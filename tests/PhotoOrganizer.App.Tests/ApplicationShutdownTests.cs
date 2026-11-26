@@ -10,7 +10,7 @@ namespace PhotoOrganizer.App.Tests;
 public sealed class ApplicationShutdownTests
 {
     [TestMethod]
-    public void IdlePlatformShutdown_AllowsHiddenMainWindowToClose()
+    public void IdlePlatformShutdown_DoesNotLatchExplicitClose()
     {
         var app = (App)RuntimeHelpers.GetUninitializedObject(typeof(App));
         var mainWindow = (MainWindow)RuntimeHelpers.GetUninitializedObject(typeof(MainWindow));
@@ -25,7 +25,7 @@ public sealed class ApplicationShutdownTests
         shutdownRequested.Invoke(app, [null, eventArgs]);
 
         Assert.IsFalse(eventArgs.Cancel);
-        Assert.IsTrue(GetPrivateField<bool>(mainWindow, "_allowExplicitClose"));
+        Assert.IsFalse(GetPrivateField<bool>(mainWindow, "_allowExplicitClose"));
     }
 
     private static void SetPrivateField<T>(T instance, string name, object? value)

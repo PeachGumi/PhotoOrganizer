@@ -151,11 +151,9 @@ public sealed partial class App : Application
     {
         if (_explicitQuitRequested) return;
 
-        if (_viewModel?.IsBusy != true)
-        {
-            _mainWindow?.AllowExplicitClose();
-            return;
-        }
+        // Avalonia passes the shutdown reason to Closing. Do not latch it:
+        // another window can still cancel shutdown and leave this one alive.
+        if (_viewModel?.IsBusy != true) return;
 
         // A normal quit/logout request must never interrupt an active scan/import and
         // then leave the user with a stale reuse approval. Forced process termination

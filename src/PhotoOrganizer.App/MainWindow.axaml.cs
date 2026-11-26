@@ -30,7 +30,10 @@ public sealed partial class MainWindow : Window
 
     private void OnClosing(object? sender, WindowClosingEventArgs e)
     {
-        if (_allowExplicitClose) return;
+        if (_allowExplicitClose || e.CloseReason is WindowCloseReason.OSShutdown or WindowCloseReason.ApplicationShutdown)
+        {
+            return;
+        }
 
         e.Cancel = true;
         if (_viewModel is not null && !_viewModel.CanCloseWindow()) return;
