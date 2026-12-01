@@ -7,6 +7,20 @@ public sealed record MediaScanResult(IReadOnlyList<string> Files, IReadOnlyList<
 
 public sealed class MediaScanner
 {
+    // Folders macOS creates at a volume root for its own bookkeeping. They are
+    // kernel-protected (EPERM even for the owner) and never hold camera output,
+    // so they must not turn an otherwise complete card scan into a failure.
+    // Only exact names directly under the scan root are skipped; any other
+    // hidden directory stays in scope and still fails closed when unreadable.
+    private static readonly HashSet<string> MacVolumeMetadataDirectories = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".Trashes",
+        ".Spotlight-V100",
+        ".fseventsd",
+        ".TemporaryItems",
+        ".DocumentRevisions-V100",
+    };
+
     private readonly MediaClassifier _classifier;
     private readonly IStorageVolumeProvider? _volumeProvider;
 
@@ -78,6 +92,11 @@ public sealed class MediaScanner
                     if ((attributes & FileAttributes.Directory) != 0)
                     {
                         if (guard.IsNestedMountedVolume(entry.FullName))
+                        {
+                            continue;
+                        }
+
+                        if (ReferenceEquals(current, scanRoot) && MacVolumeMetadataDirectories.Contains(entry.Name))
                         {
                             continue;
                         }

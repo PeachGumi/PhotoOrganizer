@@ -22,7 +22,7 @@ The application must not offer an operation that formats or erases the camera ca
 
 A scan is complete only if every directory and relevant file in the selected camera-card scope was enumerated without an I/O or metadata error.
 
-Hidden or dot-prefixed directories are not an exception: supported JPG/JPEG, configured RAW, MOV, or MP4 media inside them remains in scope and must be discovered. Unsupported hidden sidecars/system metadata remain outside import scope. Reparse points/symlinks and nested mounted volumes are excluded so scanning cannot escape the selected physical card.
+Hidden or dot-prefixed directories are not an exception: supported JPG/JPEG, configured RAW, MOV, or MP4 media inside them remains in scope and must be discovered. Unsupported hidden sidecars/system metadata remain outside import scope. The macOS volume-bookkeeping folders `.Trashes`, `.Spotlight-V100`, `.fseventsd`, `.TemporaryItems`, and `.DocumentRevisions-V100` are skipped only when they sit directly under the scan root: macOS creates them on any mounted card, protects them from all user processes, and never stores camera output there. Any other unreadable directory still makes the scan incomplete. Reparse points/symlinks and nested mounted volumes are excluded so scanning cannot escape the selected physical card.
 
 Any scan error is fail-closed. Supported zero-byte media is an error. An incomplete scan must never start an import or produce a reusable-card approval.
 

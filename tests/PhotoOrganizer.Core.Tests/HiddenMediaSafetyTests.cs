@@ -82,6 +82,75 @@ public sealed class HiddenMediaSafetyTests
         Assert.AreEqual(photo, result.Files.Single());
     }
 
+    [TestMethod]
+    [DataRow(".Trashes")]
+    [DataRow(".Spotlight-V100")]
+    [DataRow(".fseventsd")]
+    [DataRow(".TemporaryItems")]
+    [DataRow(".DocumentRevisions-V100")]
+    public void UnreadableMacVolumeMetadataAtRoot_DoesNotBlockCompleteScan(string name)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("POSIX permissions required.");
+            return;
+        }
+        using var temp = new TempDirectory();
+        var metadata = Directory.CreateDirectory(Path.Combine(temp.Path, name));
+        File.WriteAllText(Path.Combine(metadata.FullName, "trashed.jpg"), "os-managed");
+        var photo = Path.Combine(temp.Path, "DSC_0001.JPG");
+        File.WriteAllText(photo, "camera-bytes");
+        File.SetUnixFileMode(metadata.FullName, UnixFileMode.None);
+        try
+        {
+            var result = new MediaScanner(new MediaClassifier()).Scan(temp.Path);
+
+            Assert.IsTrue(result.IsComplete, string.Join(Environment.NewLine, result.Errors));
+            CollectionAssert.AreEqual(new[] { photo }, result.Files.ToArray());
+        }
+        finally
+        {
+            File.SetUnixFileMode(metadata.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [TestMethod]
+    public void MacVolumeMetadataNameBelowRoot_IsStillScanned()
+    {
+        using var temp = new TempDirectory();
+        var nested = Directory.CreateDirectory(Path.Combine(temp.Path, "DCIM", ".Trashes"));
+        var photo = Path.Combine(nested.FullName, "DSC_0001.JPG");
+        File.WriteAllText(photo, "camera-bytes");
+
+        var result = new MediaScanner(new MediaClassifier()).Scan(temp.Path);
+
+        Assert.IsTrue(result.IsComplete, string.Join(Environment.NewLine, result.Errors));
+        CollectionAssert.AreEqual(new[] { photo }, result.Files.ToArray());
+    }
+
+    [TestMethod]
+    public void UnreadableOrdinaryHiddenDirectory_StillBlocksCompleteScan()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("POSIX permissions required.");
+            return;
+        }
+        using var temp = new TempDirectory();
+        var hidden = Directory.CreateDirectory(Path.Combine(temp.Path, ".camera-hidden"));
+        File.SetUnixFileMode(hidden.FullName, UnixFileMode.None);
+        try
+        {
+            var result = new MediaScanner(new MediaClassifier()).Scan(temp.Path);
+
+            Assert.IsFalse(result.IsComplete);
+        }
+        finally
+        {
+            File.SetUnixFileMode(hidden.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
     private sealed class TempDirectory : IDisposable
     {
         public TempDirectory()
