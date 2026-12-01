@@ -44,6 +44,8 @@ public sealed partial class PlatformFileDurabilityService : IFileDurabilityServi
     private const uint MoveFileWriteThrough = 0x00000008;
     private const int FFullFsync = 51;
     private const int OpenReadOnly = 0;
+    private const int OpenWriteOnly = 1;
+    private const int PermissionDenied = 13;
     private const int InterruptedSystemCall = 4;
     private const int FileExistsError = 17;
     private const int OperationNotSupported = 45;
@@ -359,6 +361,49 @@ public sealed partial class PlatformFileDurabilityService : IFileDurabilityServi
                     // byte to the destination and asks it to flush, which is the strongest
                     // commitment such a filesystem can make. Report that weaker level instead
                     // of failing the copy or claiming a media flush that never happened.
+                    return FlushMacFile(descriptor);
+                }
+
+                if (error == PermissionDenied)
+                {
+                    // macOS 27 smbfs implements F_FULLFSYNC but rejects it with EACCES on a
+                    // read-only descriptor. Retry on a write descriptor (no truncation, no
+                    // writes). A file that cannot be opened for writing (read-only verified
+                    // backup) still gets fsync and reports the weaker flush-only level.
+                    return FullFsyncMacFileForWrite(filePath, descriptor);
+                }
+
+                return MacFailure("F_FULLFSYNC finalized file", error);
+            }
+
+            return new DurabilityResult(true);
+        }
+        finally
+        {
+            _ = CloseMac(descriptor);
+        }
+    }
+
+    private static DurabilityResult FullFsyncMacFileForWrite(string filePath, int readOnlyDescriptor)
+    {
+        var descriptor = OpenMac(filePath, OpenWriteOnly);
+        if (descriptor < 0)
+        {
+            return FlushMacFile(readOnlyDescriptor);
+        }
+
+        try
+        {
+            while (FcntlMac(descriptor, FFullFsync) != 0)
+            {
+                var error = Marshal.GetLastPInvokeError();
+                if (error == InterruptedSystemCall)
+                {
+                    continue;
+                }
+
+                if (IsOperationUnsupported(error) || error == PermissionDenied)
+                {
                     return FlushMacFile(descriptor);
                 }
 
