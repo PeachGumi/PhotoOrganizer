@@ -17,13 +17,15 @@ public sealed class FormatSafetyVerifier
     private readonly IFileHasher _hasher;
     private readonly IFileDurabilityService _durability;
     private readonly int _maxDegreeOfParallelism;
+    private readonly DestinationHashStore? _hashStore;
 
     public FormatSafetyVerifier(
         MediaClassifier classifier,
         IStorageVolumeProvider? volumeProvider = null,
         IFileHasher? hasher = null,
         IFileDurabilityService? durability = null,
-        int maxDegreeOfParallelism = 1)
+        int maxDegreeOfParallelism = 1,
+        DestinationHashStore? hashStore = null)
     {
         if (maxDegreeOfParallelism <= 0)
         {
@@ -38,12 +40,28 @@ public sealed class FormatSafetyVerifier
         _hasher = hasher ?? new Sha256FileHasher();
         _durability = durability ?? new PlatformFileDurabilityService();
         _maxDegreeOfParallelism = maxDegreeOfParallelism;
+        _hashStore = hashStore;
     }
 
     public async Task<FormatVerificationResult> VerifyAsync(
         IEnumerable<string> sourceFiles,
         string destinationRoot,
         CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            return await VerifyCoreAsync(sourceFiles, destinationRoot, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _hashStore?.Save();
+        }
+    }
+
+    private async Task<FormatVerificationResult> VerifyCoreAsync(
+        IEnumerable<string> sourceFiles,
+        string destinationRoot,
+        CancellationToken cancellationToken)
     {
         var supported = sourceFiles
             .Where(_classifier.IsSupported)
@@ -76,7 +94,7 @@ public sealed class FormatSafetyVerifier
         // This cache is only a cheap within-invocation prefilter. A cached hash may
         // never approve reuse by itself: every source-to-destination match receives a
         // fresh durability sync and post-sync hash below.
-        var destinationHashCache = new AsyncHashCache(_hasher);
+        var destinationHashCache = new AsyncHashCache(_hasher, _hashStore);
         var results = new SourceVerificationResult[supported.Length];
 
         if (_maxDegreeOfParallelism == 1)
@@ -190,11 +208,12 @@ public sealed class FormatSafetyVerifier
                         continue;
                     }
 
-                    // This cache is only a prefilter. It is shared safely by source
-                    // workers, but its lifetime is limited to this verification call.
-                    var destinationHash = await destinationHashCache
+                    // This cache is only a prefilter shared by source workers. A hash
+                    // remembered from an earlier import can only rule a candidate out;
+                    // any equal hash is re-read after durable synchronization below.
+                    var destinationHash = (await destinationHashCache
                         .GetAsync(candidate, cancellationToken)
-                        .ConfigureAwait(false);
+                        .ConfigureAwait(false)).Sha256;
 
                     if (!string.Equals(sourceHash, destinationHash, StringComparison.Ordinal))
                     {

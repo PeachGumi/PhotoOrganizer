@@ -40,6 +40,7 @@ public sealed partial class App : Application
             _desktop = desktop;
             desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
+            MainWindowViewModel.DestinationHashStorePath = JsonSettingsFile.GetPath("destination-hashes.json");
             _viewModel = new MainWindowViewModel(
                 StorageProvider,
                 StorageSessions,

@@ -470,11 +470,25 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
         AppendLog($"{operation}失敗: {exception.Message}");
     }
 
+    /// <summary>Set by the real app before construction; tests keep an in-memory store.</summary>
+    internal static string? DestinationHashStorePath { get; set; }
+
+    private readonly DestinationHashStore _destinationHashStore = CreateDestinationHashStore();
+
+    private static DestinationHashStore CreateDestinationHashStore()
+    {
+        var path = DestinationHashStorePath;
+        if (path is null) return new DestinationHashStore();
+        var initial = JsonSettingsFile.Load<Dictionary<string, DestinationHashEntry>?>(path, null);
+        return new DestinationHashStore(initial, snapshot => JsonSettingsFile.Save(path, snapshot, out _));
+    }
+
     private ImportCoordinator CreateCoordinator() => new(
         _classifier,
         _storageSessions,
         _cardRoots,
-        _volumeProvider);
+        _volumeProvider,
+        destinationHashStore: _destinationHashStore);
 
     private void RebuildCoordinator()
     {

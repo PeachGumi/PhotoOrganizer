@@ -9,11 +9,13 @@ public sealed class DestinationLibrary
     private readonly IStorageVolumeProvider? _volumeProvider;
     private readonly IFileHasher _hasher;
     private readonly int _maxDegreeOfParallelism;
+    private readonly DestinationHashStore? _hashStore;
 
     public DestinationLibrary(
         IStorageVolumeProvider? volumeProvider = null,
         IFileHasher? hasher = null,
-        int maxDegreeOfParallelism = 1)
+        int maxDegreeOfParallelism = 1,
+        DestinationHashStore? hashStore = null)
     {
         if (maxDegreeOfParallelism <= 0)
         {
@@ -26,6 +28,7 @@ public sealed class DestinationLibrary
         _volumeProvider = volumeProvider;
         _hasher = hasher ?? new Sha256FileHasher();
         _maxDegreeOfParallelism = maxDegreeOfParallelism;
+        _hashStore = hashStore;
     }
 
     public async Task<BackupLookupResult> FindVerifiedBackupsAsync(
@@ -34,6 +37,23 @@ public sealed class DestinationLibrary
         CancellationToken cancellationToken = default,
         IProgress<long>? indexProgress = null)
     {
+        try
+        {
+            return await FindVerifiedBackupsCoreAsync(sourceFiles, destinationRoot, cancellationToken, indexProgress)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            _hashStore?.Save();
+        }
+    }
+
+    private async Task<BackupLookupResult> FindVerifiedBackupsCoreAsync(
+        IEnumerable<string> sourceFiles,
+        string destinationRoot,
+        CancellationToken cancellationToken,
+        IProgress<long>? indexProgress)
+    {
         var destinationIndex = DestinationFileIndexer.Build(
             destinationRoot,
             _volumeProvider,
@@ -41,7 +61,7 @@ public sealed class DestinationLibrary
             cancellationToken: cancellationToken,
             progress: indexProgress);
         var errors = destinationIndex.Errors.ToList();
-        var destinationHashCache = new AsyncHashCache(_hasher);
+        var destinationHashCache = new AsyncHashCache(_hasher, _hashStore);
         var sources = sourceFiles
             .Select(Path.GetFullPath)
             .Distinct(PathComparer.Instance)
@@ -143,14 +163,22 @@ public sealed class DestinationLibrary
                 try
                 {
                     // A destination file may be compared with several source files in
-                    // one lookup. Cache its real SHA-256 only for this operation; the
-                    // cache is never persisted and never reused by final reuse approval.
+                    // one lookup. A hash remembered from an earlier import can only rule
+                    // the candidate out; an equal remembered hash is re-read below.
                     var candidateHash = await destinationHashCache
                         .GetAsync(candidate, cancellationToken)
                         .ConfigureAwait(false);
 
-                    if (string.Equals(sourceHash, candidateHash, StringComparison.Ordinal))
+                    if (string.Equals(sourceHash, candidateHash.Sha256, StringComparison.Ordinal))
                     {
+                        if (!candidateHash.Fresh)
+                        {
+                            var freshHash = await destinationHashCache
+                                .GetFreshAsync(candidate, cancellationToken)
+                                .ConfigureAwait(false);
+                            if (!string.Equals(sourceHash, freshHash, StringComparison.Ordinal)) continue;
+                        }
+
                         // The hash task may have outlived the first path check and
                         // read through a replacement alias. Re-check before a
                         // duplicate lookup can report a source alias as a backup.

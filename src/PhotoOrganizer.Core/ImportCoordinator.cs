@@ -21,7 +21,8 @@ public sealed class ImportCoordinator
         StorageSessionTracker storageSessions,
         CameraCardRootResolver cardRoots,
         IStorageVolumeProvider volumeProvider,
-        IFileDurabilityService? durabilityService = null)
+        IFileDurabilityService? durabilityService = null,
+        DestinationHashStore? destinationHashStore = null)
     {
         _classifier = classifier;
         _scanner = new MediaScanner(classifier, volumeProvider);
@@ -30,10 +31,12 @@ public sealed class ImportCoordinator
             classifier,
             volumeProvider,
             durability: durabilityService,
-            maxDegreeOfParallelism: MaxConcurrentIoOperations);
+            maxDegreeOfParallelism: MaxConcurrentIoOperations,
+            hashStore: destinationHashStore);
         _destinationLibrary = new DestinationLibrary(
             volumeProvider,
-            maxDegreeOfParallelism: MaxConcurrentIoOperations);
+            maxDegreeOfParallelism: MaxConcurrentIoOperations,
+            hashStore: destinationHashStore);
         _dateResolver = new MediaDateResolver();
         _storageSessions = storageSessions;
         _cardRoots = cardRoots;

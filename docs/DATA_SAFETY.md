@@ -104,3 +104,5 @@ A newly detected second card must never replace the currently selected/processin
 ## Test policy
 
 Every safety defect must receive a regression test in the shared Core whenever the behavior is platform-independent. Platform-specific storage and lifecycle defects must receive tests in their platform adapter project plus real-device release acceptance where simulation is insufficient.
+
+Destination SHA-256 values are remembered between imports in `destination-hashes.json` (app settings folder), keyed by path, size and last-write time. A remembered hash is only a prefilter that rules a same-size candidate out without reading it again. It never proves a backup: an equal remembered hash is re-read before the pre-copy lookup counts it, and final reuse verification still re-hashes every matched destination after durable synchronization. Deleting the file only makes the next import slower.
