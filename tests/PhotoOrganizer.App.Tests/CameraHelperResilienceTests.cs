@@ -179,6 +179,23 @@ public sealed class CameraHelperResilienceTests : IDisposable
     }
 
     [TestMethod]
+    public async Task SlowDownload_IsNotKilledByCatalogDeadline()
+    {
+        if (SkipIfUnsupported()) return;
+
+        using var client = CreateTunedClient("slow-download", catalogTimeout: TimeSpan.FromMilliseconds(1000));
+        client.Start();
+        await Task.Delay(400);
+        var directory = Path.Combine(_directory, "slow");
+        Directory.CreateDirectory(directory);
+
+        var result = await client.DownloadAsync("dev-fake-1", "item-1", directory, "IMG_0001.JPG", CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.AreEqual(3, result.Size, "A transfer slower than the catalog deadline must still complete.");
+    }
+
+    [TestMethod]
     public async Task MalformedCatalog_MissingItemsMember_ThrowsInsteadOfEmptySuccess()
     {
         if (SkipIfUnsupported()) return;
@@ -380,6 +397,9 @@ def main():
             file_name = cmd.get(""fileName"", """")
             os.makedirs(directory, exist_ok=True)
             path = os.path.join(directory, file_name)
+            if BEHAVIOR == ""slow-download"":
+                # A large file legitimately takes longer than the catalog deadline.
+                time.sleep(2.5)
             with open(path, ""wb"") as handle:
                 handle.write(b""abc"")
             emit({

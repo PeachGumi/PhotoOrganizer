@@ -89,7 +89,8 @@ public sealed class CameraHelperClient : ICameraDeviceService
     private static readonly TimeSpan DefaultMinimumRestartDelay = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan DefaultMaximumRestartDelay = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan DefaultStabilityWindow = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan DefaultCatalogResponseTimeout = TimeSpan.FromSeconds(60);
+    // Longer than the helper's own 90 s catalog timeout, so the helper reports first.
+    private static readonly TimeSpan DefaultCatalogResponseTimeout = TimeSpan.FromSeconds(150);
     private const int DefaultMaxConsecutiveUnexpectedExits = 5;
 
     private readonly string _helperPath;
@@ -188,6 +189,7 @@ public sealed class CameraHelperClient : ICameraDeviceService
         ArgumentNullException.ThrowIfNull(deviceId);
         var response = await SendRequestAsync(
             CameraHelperProtocol.BuildCatalogCommand(NextRequestId(), deviceId),
+            _catalogResponseTimeout,
             cancellationToken).ConfigureAwait(false);
 
         if (response.Type == "error")
@@ -228,6 +230,9 @@ public sealed class CameraHelperClient : ICameraDeviceService
         ArgumentNullException.ThrowIfNull(itemId);
         var response = await SendRequestAsync(
             CameraHelperProtocol.BuildDownloadCommand(NextRequestId(), deviceId, itemId, directory, fileName),
+            // Large videos legitimately take minutes. A stalled transfer is cancelled by the
+            // helper's no-progress watchdog, and the caller applies a size-based per-file timeout.
+            Timeout.InfiniteTimeSpan,
             cancellationToken).ConfigureAwait(false);
 
         if (response.Type == "error")
@@ -255,6 +260,7 @@ public sealed class CameraHelperClient : ICameraDeviceService
 
     private async Task<CameraHelperProtocol.HelperMessage> SendRequestAsync(
         string commandLine,
+        TimeSpan responseTimeout,
         CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -307,7 +313,7 @@ public sealed class CameraHelperClient : ICameraDeviceService
                 }
             },
             (completion, requestId, process, this),
-            _catalogResponseTimeout,
+            responseTimeout,
             Timeout.InfiniteTimeSpan);
 
         try

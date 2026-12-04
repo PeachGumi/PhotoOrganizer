@@ -420,19 +420,22 @@ final class HelperEngine: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDeleg
 
     // MARK: リクエスト監視 (開始 / 停滞タイムアウト)
 
-    /// 転送停滞とみなす無進捗時間。カメラ転送の途中で止まったとき、
-    /// キュー全体が永久に塞がれるのを防ぐ。通常速度であれば間に合う余裕を持たせる。
-    private let stallTimeoutSeconds: TimeInterval = 45
+    /// 転送の上限時間。ImageCaptureCore が転送中の書き込み先を公開しないため進捗は見ず、
+    /// App 側のファイル単位タイムアウト (size÷1MiB/s×3+30秒、1〜30分) より 2 分長い固定期限で打ち切る。
+    private static func downloadDeadlineSeconds(fileSize: Int64) -> TimeInterval {
+        let base = Double(max(fileSize, 0)) / 1_048_576.0 * 3.0 + 30.0
+        return min(max(base, 60.0), 1800.0) + 120.0
+    }
 
     private func startWatchdog() {
         watchdogTimer?.invalidate()
-        // active 開始時刻と進捗ベースラインは呼び出し側が設定済みの前提。
+        // active 開始時刻と期限は呼び出し側が設定済みの前提。
         watchdogTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.checkActiveWatchdog()
         }
     }
 
-    /// 1秒ごとの監視: catalog は開始からの総時間、download は出力ファイルの成長停滞を見る。
+    /// 1秒ごとの監視: catalog・download とも開始からの総時間で打ち切る。
     private func checkActiveWatchdog() {
         guard let current = active, !current.completed else { return }
         let now = Date()
@@ -441,52 +444,15 @@ final class HelperEngine: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDeleg
             if now.timeIntervalSince(activeStartedAt) >= catalogTimeoutSeconds {
                 completeActive(code: "timeout", message: "content catalog not ready within \(Int(catalogTimeoutSeconds))s")
             }
-        case .download(_, let directory, let fileName):
-            let size = transferOutputSize(directory: directory, fileName: fileName)
-            if size >= 0, size != lastTransferSize {
-                lastTransferSize = size
-                lastTransferProgressAt = now
-                return
-            }
-            if size >= 0, now.timeIntervalSince(lastTransferProgressAt) < stallTimeoutSeconds {
-                return
-            }
-            if size < 0, now.timeIntervalSince(activeStartedAt) < stallTimeoutSeconds {
-                // 出力ファイルがまだ現れていない (セッション確立中等)。猶予内は待つ。
-                return
-            }
-            // 停滞: SDK の cancelDownload にキャンセルを委ね、既存の timeout で失敗確定する。
+        case .download:
+            guard now.timeIntervalSince(activeStartedAt) >= activeDownloadDeadlineSeconds else { return }
+            // 期限超過: SDK の cancelDownload にキャンセルを委ね、既存の timeout で失敗確定する。
             // キャンセル完了の didDownloadFile は completed 済みなので二重応答にならない。
             if let state = devices[current.deviceId] {
                 state.device.cancelDownload()
             }
-            completeActive(code: "timeout", message: "download stalled (no progress for \(Int(stallTimeoutSeconds))s); cancelled")
+            completeActive(code: "timeout", message: "download did not finish within \(Int(activeDownloadDeadlineSeconds))s; cancelled")
         }
-    }
-
-    /// ダウンロード出力ファイルの現在サイズ。overwrite=false で別名に逃げた場合も
-    /// 開始時刻以降に作られた同名ベースのファイルを拾う。見つからなければ -1。
-    private func transferOutputSize(directory: String, fileName: String) -> Int64 {
-        let basePath = (directory as NSString).appendingPathComponent(fileName)
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: basePath),
-           let size = attrs[.size] as? NSNumber {
-            return size.int64Value
-        }
-        let stem = (fileName as NSString).deletingPathExtension
-        let ext = (fileName as NSString).pathExtension
-        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory) else {
-            return -1
-        }
-        var found: Int64 = -1
-        for entry in entries where entry.hasPrefix(stem) && (ext.isEmpty || entry.hasSuffix("." + ext)) && entry != fileName {
-            let full = (directory as NSString).appendingPathComponent(entry)
-            guard let attrs = try? FileManager.default.attributesOfItem(atPath: full),
-                  let created = attrs[.creationDate] as? Date,
-                  created.timeIntervalSince(activeStartedAt) > -2.0,
-                  let size = attrs[.size] as? NSNumber else { continue }
-            found = max(found, size.int64Value)
-        }
-        return found
     }
 
     private func startCatalog(state: DeviceState) {
@@ -543,8 +509,7 @@ final class HelperEngine: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDeleg
 
     /// active リクエストの開始時刻と転送進捗ベースライン (watchdog 用)。
     private var activeStartedAt = Date()
-    private var lastTransferSize: Int64 = -1
-    private var lastTransferProgressAt = Date()
+    private var activeDownloadDeadlineSeconds: TimeInterval = 0
 
     // MARK: download
 
@@ -586,11 +551,9 @@ final class HelperEngine: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDeleg
             ICDownloadOption.deleteAfterSuccessfulDownload: false,
             ICDownloadOption.sidecarFiles: false,
         ]
-        // 停滞監視: requestDownloadFile は成功時コールバックしか保証しないため、
-        // 転送が止まったまま戻らない経路を watchdog で打ち切る。
+        // requestDownloadFile が戻らない経路でキューが永久に塞がれないよう、期限で打ち切る。
         activeStartedAt = Date()
-        lastTransferSize = -1
-        lastTransferProgressAt = Date()
+        activeDownloadDeadlineSeconds = HelperEngine.downloadDeadlineSeconds(fileSize: cameraFile.fileSize)
         startWatchdog()
         state.device.requestDownloadFile(
             cameraFile,
