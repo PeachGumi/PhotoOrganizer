@@ -17,6 +17,9 @@ public sealed partial class MainWindowViewModel
     private bool _cameraAutoImport = AppPreferences.DefaultCameraAutoImport;
     private string _cameraEventNamePreference = AppPreferences.DefaultCameraEventName;
     private string? _activeCameraImportDeviceId;
+
+    /// <summary>Upper bound of one staged batch; tests shrink it to exercise multi-batch runs.</summary>
+    internal long CameraMaxBatchBytes { get; set; } = CameraImportPlanner.DefaultMaxBatchBytes;
     private bool _cameraBusyObserved;
     private bool _drainingCameraQueue;
 
@@ -351,7 +354,7 @@ public sealed partial class MainWindowViewModel
 
             var ledgerKeys = ledgerStore.Load().ToHashSet(StringComparer.Ordinal);
             var ledger = new CameraImportLedger(ledgerKeys);
-            var planner = new CameraImportPlanner(_classifier);
+            var planner = new CameraImportPlanner(_classifier, CameraMaxBatchBytes);
             var plan = await Task.Run(
                 () => planner.Plan(deviceRoot, deviceKey, catalog, ledger),
                 importCancellation.Token).ConfigureAwait(true);
@@ -385,6 +388,10 @@ public sealed partial class MainWindowViewModel
             {
                 if (_disposed) return;
                 importCancellation.Token.ThrowIfCancellationRequested();
+
+                // A previous batch's staging scan also verifies files left over from an
+                // earlier interrupted run, so later batches may already be fully ledgered.
+                if (batch.Items.All(item => ledgerKeys.Contains(item.Key))) continue;
                 if (!IsCameraStillConnected(device.DeviceId))
                 {
                     failed = true;
@@ -590,7 +597,9 @@ public sealed partial class MainWindowViewModel
                     return;
                 }
 
-                var plannedByPath = batch.Items
+                // Every staged file verified in this run is proven imported, including
+                // leftovers that belong to later batches of the plan.
+                var plannedByPath = plan.Batches.SelectMany(planned => planned.Items)
                     .GroupBy(item => PathSafety.Normalize(item.StagingPath), _storageSessions.PathComparison == StringComparison.OrdinalIgnoreCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
                     .ToDictionary(group => group.Key, group => group.First(), _storageSessions.PathComparison == StringComparison.OrdinalIgnoreCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
                 var ledgerChanged = false;

@@ -474,6 +474,43 @@ public sealed class CameraWorkflowTests
         Assert.IsFalse(environment.Service.DownloadedItemIds.Contains("it-y"));
     });
 
+    [TestMethod]
+    public async Task CameraImport_LeftoverStagedFilesFromLaterBatches_AreLedgeredNotRetransferred() => await RunCoreDependentTest(async environment =>
+    {
+        using var viewModel = environment.CreateViewModel();
+        environment.Service.SetCatalog([
+            CameraEnvironment.Item("it-1", "IMG_0001.JPG", 64),
+            CameraEnvironment.Item("it-2", "IMG_0002.JPG", 64),
+            CameraEnvironment.Item("it-3", "IMG_0003.JPG", 64)
+        ]);
+
+        // Run 1: one batch; it-1 and it-2 reach staging, it-3 fails.
+        var failThird = true;
+        environment.Service.OnDownloadAsync = (item, ct) =>
+            failThird && item.ItemId == "it-3" ? throw new IOException("simulated transfer failure") : Task.CompletedTask;
+        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        Assert.IsTrue(await WaitForAsync(() => environment.Service.DownloadedItemIds.Contains("it-3") && !viewModel.IsBusy, 15000));
+        Assert.AreEqual(0, environment.LedgerStore.Load().Count);
+
+        // Run 2: one item per batch. Batch 1 verifies the leftover it-2 too.
+        failThird = false;
+        viewModel.CameraMaxBatchBytes = 100;
+        viewModel.InvokeHandleCameraDisconnected("dev-1");
+        await Task.Delay(150);
+        environment.Service.DownloadedItemIds.Clear();
+        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadedItemIds.Count >= 1, 20000));
+        await WaitForAsync(() => !viewModel.IsBusy);
+
+        CollectionAssert.AreEqual(new[] { "it-3" }, environment.Service.DownloadedItemIds.ToArray(), viewModel.LogText);
+        Assert.AreEqual(3, environment.LedgerStore.Load().Count, viewModel.LogText);
+        Assert.AreEqual(0, Directory.EnumerateFiles(environment.StagingRootPath, "*", SearchOption.AllDirectories).Count());
+        foreach (var name in new[] { "IMG_0001.JPG", "IMG_0002.JPG", "IMG_0003.JPG" })
+        {
+            Assert.AreEqual(1, Directory.EnumerateFiles(environment.DestinationPath, name, SearchOption.AllDirectories).Count(), name);
+        }
+    });
+
     private static async Task RunCoreDependentTest(Func<CameraEnvironment, Task> body)
     {
         using var environment = CameraEnvironment.Create();
