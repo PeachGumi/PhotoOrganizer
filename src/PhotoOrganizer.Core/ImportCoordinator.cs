@@ -101,6 +101,14 @@ public sealed class ImportCoordinator
             []);
     }
 
+    /// <summary>
+    /// Scans the application-owned local staging folder that holds files downloaded from a
+    /// directly connected camera. Does not go through CameraCardRootResolver.
+    /// </summary>
+    public ScanSessionResult ScanStagedCameraFolder(
+        string stagingRoot,
+        CancellationToken cancellationToken = default) => throw new NotImplementedException();
+
     public async Task<ImportRunResult> ImportAsync(
         ImportScanSession session,
         string destinationRoot,
