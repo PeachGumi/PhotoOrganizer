@@ -39,7 +39,14 @@ public sealed record ImportProgress(ImportProgressPhase Phase, int Current, int 
 public sealed record ImportScanSession(
     string CardRoot,
     StorageSessionIdentity SourceIdentity,
-    IReadOnlyList<string> Files);
+    IReadOnlyList<string> Files)
+{
+    /// <summary>
+    /// True when CardRoot is the application-owned local staging folder for a directly
+    /// connected camera rather than a mounted camera card.
+    /// </summary>
+    public bool IsAppStaging { get; init; }
+}
 
 public sealed record ScanSessionResult(
     ImportSafetyStatus Status,

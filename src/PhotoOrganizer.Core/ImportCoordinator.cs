@@ -101,6 +101,76 @@ public sealed class ImportCoordinator
             []);
     }
 
+    /// <summary>
+    /// Scans the application-owned local staging folder that holds files downloaded from a
+    /// directly connected camera. Does not go through CameraCardRootResolver.
+    /// </summary>
+    public ScanSessionResult ScanStagedCameraFolder(
+        string stagingRoot,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        string root;
+        try
+        {
+            root = PathSafety.Normalize(stagingRoot);
+        }
+        catch
+        {
+            root = string.Empty;
+        }
+
+        if (string.IsNullOrWhiteSpace(root)
+            || !Directory.Exists(root)
+            || !PathSafety.TryValidateDirectFilesystemPath(root, out _))
+        {
+            return BlockedScan(
+                "The camera staging folder is unavailable or is not a direct filesystem path.",
+                ScanFailureReason.InvalidCardRoot);
+        }
+
+        var identity = _storageSessions.Capture(root);
+        if (identity is null)
+        {
+            return BlockedScan(
+                "The camera staging mount-session identity is unavailable.",
+                ScanFailureReason.MissingMountSessionIdentity);
+        }
+
+        // Unlike a removable camera card, the staging folder lives on a volume the app
+        // already trusts, so a missing physical-device fingerprint is not a blocker here.
+
+        var scan = _scanner.Scan(root, cancellationToken);
+        if (!_storageSessions.Matches(identity, root))
+        {
+            return BlockedScan(
+                "The camera staging volume changed while it was being scanned.",
+                ScanFailureReason.StorageChanged);
+        }
+
+        if (!scan.IsComplete)
+        {
+            return BlockedScan(
+                "The camera staging folder could not be scanned completely.",
+                ScanFailureReason.IncompleteScan,
+                scan.Errors);
+        }
+
+        if (scan.Files.Count == 0)
+        {
+            return BlockedScan(
+                "No supported media exists in the camera staging folder.",
+                ScanFailureReason.NoSupportedMedia);
+        }
+
+        return new ScanSessionResult(
+            ImportSafetyStatus.Ready,
+            new ImportScanSession(root, identity, scan.Files) { IsAppStaging = true },
+            $"Complete scan: {scan.Files.Count} supported file(s).",
+            []);
+    }
+
     public async Task<ImportRunResult> ImportAsync(
         ImportScanSession session,
         string destinationRoot,
@@ -116,7 +186,8 @@ public sealed class ImportCoordinator
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (string.IsNullOrWhiteSpace(session.SourceIdentity.PhysicalDeviceFingerprint))
+            if (!session.IsAppStaging
+                && string.IsNullOrWhiteSpace(session.SourceIdentity.PhysicalDeviceFingerprint))
             {
                 return Blocked("The camera-card physical-device identity is unavailable. Scan it again before importing.", summary);
             }
@@ -154,13 +225,15 @@ public sealed class ImportCoordinator
                 return Blocked("Destination physical-device identity is unavailable. Choose a destination whose physical storage can be verified.", summary);
             }
 
-            if (destinationIdentity.SessionId == session.SourceIdentity.SessionId
-                || string.Equals(destinationIdentity.Fingerprint, session.SourceIdentity.Fingerprint, StringComparison.Ordinal))
+            if (!session.IsAppStaging
+                && (destinationIdentity.SessionId == session.SourceIdentity.SessionId
+                    || string.Equals(destinationIdentity.Fingerprint, session.SourceIdentity.Fingerprint, StringComparison.Ordinal)))
             {
                 return Blocked("Destination must be on a different volume from the camera card.", summary);
             }
 
-            if (string.Equals(
+            if (!session.IsAppStaging
+                && string.Equals(
                     destinationIdentity.PhysicalDeviceFingerprint,
                     session.SourceIdentity.PhysicalDeviceFingerprint,
                     StringComparison.Ordinal))

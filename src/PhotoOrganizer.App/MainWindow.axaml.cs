@@ -136,6 +136,21 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async void CameraImport_Click(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (_viewModel is not null) await _viewModel.StartCameraImportAsync();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception exception)
+        {
+            ReportUiFailure("カメラ取り込み", exception);
+        }
+    }
+
     private void Cancel_Click(object? sender, RoutedEventArgs e)
     {
         _viewModel?.CancelImport();

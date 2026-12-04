@@ -168,6 +168,19 @@ Photo Organizer は、こうした確認をまとめて行い、**「いつSDカ
 
 ---
 
+## カメラ直接取り込み (macOS)
+
+RICOH GR IV のように USB接続でマスストレージにならず PTP/MTP としてだけ見えるカメラは、
+macOS では USBケーブルで接続したまま直接取り込めます。アプリに同梱の
+`photoorganizer-camera-helper` (ImageCaptureCore) がカメラと通信し、
+ローカルステージング経由で通常と同じ検証付き取り込みに流れます。
+カメラ内のファイルは削除・変更しません。USBマスストレージでマウントされるカメラは
+従来どおり SDカード経路を使います。Windows は対象外です。
+
+対応条件・仕組み・安全性の限界・実機確認手順は [`docs/CAMERA_IMPORT.md`](docs/CAMERA_IMPORT.md) を参照してください。
+
+---
+
 ## 対応形式
 
 ### RAW
@@ -467,6 +480,7 @@ Photo Organizer は Windows のシステムトレイ、macOS のメニューバ�
 
 - 保存先
 - RAW拡張子
+- カメラ直接取り込み (macOS): カメラ接続時の自動取り込み、カメラ取り込みのイベント名
 - ログイン時の自動起動
 - バックグラウンド起動
 
@@ -846,6 +860,7 @@ OSごとに異なるのは、ストレージの識別方法、書き込み完了
 | [`docs/STORAGE_IDENTITY.md`](docs/STORAGE_IDENTITY.md) | ボリューム / 物理デバイス / マウントセッションの識別方法 |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 共通CoreとOS固有層の設計 |
 | [`docs/MIGRATION_PLAN.md`](docs/MIGRATION_PLAN.md) | 旧版から統合版への移行方針 |
+| [`docs/CAMERA_IMPORT.md`](docs/CAMERA_IMPORT.md) | カメラ直接取り込み (PTP/MTP) の対応条件・仕組み・プロトコル・実機確認 |
 | [`docs/RELEASE.md`](docs/RELEASE.md) | 署名・公証・プレリリース・正式版公開の仕組み |
 | [`docs/RELEASE_ACCEPTANCE.md`](docs/RELEASE_ACCEPTANCE.md) | クリーン環境・実SDカード・取り外し・ログイン・署名に関する受け入れ試験 |
 | [`SECURITY.md`](SECURITY.md) | 脆弱性の報告方法とセキュリティ方針 |
