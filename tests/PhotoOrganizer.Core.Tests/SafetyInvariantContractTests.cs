@@ -155,7 +155,11 @@ public sealed class SafetyInvariantContractTests
         || (relative == "src/PhotoOrganizer.App/JsonSettingsFile.cs"
             && line.Contains("File.Delete(temporary)", StringComparison.Ordinal))
         || (relative == "src/PhotoOrganizer.App/StartupRegistrationService.cs"
-            && line.Contains("File.Delete(plistPath)", StringComparison.Ordinal));
+            && line.Contains("File.Delete(plistPath)", StringComparison.Ordinal))
+        // CameraStagingStore deletes only verified staged copies or stale partials
+        // inside the app-owned staging tree, after path-confinement and regular-file checks.
+        || (relative == "src/PhotoOrganizer.App/CameraStagingStore.cs"
+            && line.Contains("File.Delete(path)", StringComparison.Ordinal));
 
     private static bool IsAllowedMove(string relative, string line) =>
         (relative == "src/PhotoOrganizer.Core/FileDurability.cs"
@@ -163,7 +167,11 @@ public sealed class SafetyInvariantContractTests
         || (relative == "src/PhotoOrganizer.App/JsonSettingsFile.cs"
             && line.Contains("File.Move(temporary, path, overwrite: true)", StringComparison.Ordinal))
         || (relative == "src/PhotoOrganizer.App/StartupRegistrationService.cs"
-            && line.Contains("File.Move(temporary, plistPath, overwrite: true)", StringComparison.Ordinal));
+            && line.Contains("File.Move(temporary, plistPath, overwrite: true)", StringComparison.Ordinal))
+        // CameraStagingStore promotes a verified download to its final staging name
+        // without overwriting; same-size collisions are reused instead of replaced.
+        || (relative == "src/PhotoOrganizer.App/CameraStagingStore.cs"
+            && line.Contains("File.Move(partialPath, stagingPath, overwrite: false)", StringComparison.Ordinal));
 
     private static string FindRepositoryRoot()
     {

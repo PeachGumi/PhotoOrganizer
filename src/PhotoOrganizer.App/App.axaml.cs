@@ -11,6 +11,7 @@ namespace PhotoOrganizer.App;
 public sealed partial class App : Application
 {
     private StorageMonitor? _storageMonitor;
+    private CameraHelperClient? _cameraHelperClient;
     private IClassicDesktopStyleApplicationLifetime? _desktop;
     private MainWindow? _mainWindow;
     private SettingsWindow? _settingsWindow;
@@ -41,10 +42,26 @@ public sealed partial class App : Application
             desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
             MainWindowViewModel.DestinationHashStorePath = JsonSettingsFile.GetPath("destination-hashes.json");
+            CameraHelperClient? cameraHelper = null;
+            try
+            {
+                var candidate = new CameraHelperClient();
+                if (candidate.IsAvailable) cameraHelper = candidate;
+                else candidate.Dispose();
+            }
+            catch (Exception exception)
+            {
+                Trace.WriteLine($"Photo Organizer camera helper initialization failed: {exception}");
+            }
+            _cameraHelperClient = cameraHelper;
+
             _viewModel = new MainWindowViewModel(
                 StorageProvider,
                 StorageSessions,
-                CameraCardRoots);
+                CameraCardRoots,
+                StorageEjectServiceFactory.Create(),
+                new AppPreferencesStore(),
+                cameraHelper);
             _viewModel.RequestShowWindow += ShowMainWindow;
 
             _mainWindow = new MainWindow(_viewModel);
@@ -67,6 +84,14 @@ public sealed partial class App : Application
             // monitor's initial refresh runs on a worker thread.
             _storageMonitor = new StorageMonitor(StorageSessions);
             _storageMonitor.Start();
+            try
+            {
+                _cameraHelperClient?.Start();
+            }
+            catch (Exception exception)
+            {
+                Trace.WriteLine($"Photo Organizer camera helper start failed: {exception}");
+            }
 
             // Initial card discovery must also run when the application starts hidden.
             // A detected camera card will request that the workflow window be shown.
