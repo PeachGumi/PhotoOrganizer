@@ -269,6 +269,16 @@ public sealed class CameraWorkflowTests
     }
 
     [TestMethod]
+    public async Task HelperRediscovery_WaitsForManualImportInsteadOfStartingAutomatically() => await RunCoreDependentTest(async environment =>
+    {
+        using var viewModel = environment.CreateViewModel();
+        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device() with { SuppressAutomaticImport = true });
+        Assert.IsTrue(await WaitForAsync(() => viewModel.CameraDetailText.Contains("カメラから取り込む") || environment.Service.CatalogCalls > 0));
+        Assert.AreEqual(0, environment.Service.CatalogCalls, "Rediscovery must not start an automatic import.");
+        StringAssert.Contains(viewModel.CameraDetailText, "カメラから取り込む");
+    });
+
+    [TestMethod]
     public async Task BusyCameraImport_DefersSecondCameraUntilFinished() => await RunCoreDependentTest(async environment =>
     {
         using var viewModel = environment.CreateViewModel();

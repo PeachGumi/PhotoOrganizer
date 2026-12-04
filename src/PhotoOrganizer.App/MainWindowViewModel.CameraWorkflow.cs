@@ -122,6 +122,12 @@ public sealed partial class MainWindowViewModel
 
         var preferences = _preferencesStore.Load();
         if (!preferences.EffectiveCameraAutoImport) return;
+        if (info.SuppressAutomaticImport)
+        {
+            CameraDetailText = "カメラ連携が復旧しました。再開するには「カメラから取り込む」を選んでください。";
+            AppendLog(CameraDetailText);
+            return;
+        }
 
         _pendingCameraAutoImports.RemoveAll(id => string.Equals(id, info.DeviceId, StringComparison.Ordinal));
         _pendingCameraAutoImports.Add(info.DeviceId);
