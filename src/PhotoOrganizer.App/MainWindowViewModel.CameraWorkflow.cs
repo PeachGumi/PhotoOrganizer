@@ -1,0 +1,776 @@
+using System.Diagnostics;
+using PhotoOrganizer.Core;
+
+namespace PhotoOrganizer.App;
+
+public sealed partial class MainWindowViewModel
+{
+    private static readonly TimeSpan CameraAutoRetrySuppression = TimeSpan.FromMinutes(10);
+    private const long CameraStagingHeadroomBytes = 1L * 1024 * 1024 * 1024;
+    private const long CameraTransferFloorBytesPerSecond = 1L * 1024 * 1024;
+    private static readonly TimeSpan CameraTransferMinimumTimeout = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan CameraTransferMaximumTimeout = TimeSpan.FromMinutes(30);
+
+    private readonly List<CameraDeviceInfo> _connectedCameras = [];
+    private readonly List<string> _pendingCameraAutoImports = [];
+    private readonly Dictionary<string, DateTime> _cameraAutoFailureTimestamps = new(StringComparer.Ordinal);
+    private string _cameraStatusText = "カメラ: 未接続";
+    private string _cameraDetailText = string.Empty;
+    private bool _cameraAutoImport = AppPreferences.DefaultCameraAutoImport;
+    private string _cameraEventNamePreference = AppPreferences.DefaultCameraEventName;
+    private string? _activeCameraImportDeviceId;
+    private string? _activeCameraImportDeviceKey;
+    private bool _cameraBusyObserved;
+    private bool _drainingCameraQueue;
+
+    public bool CameraImportAvailable => _cameraDeviceService.IsAvailable;
+
+    public bool HasConnectedCameras => _connectedCameras.Count > 0;
+
+    public bool CanImportFromCamera => CameraImportAvailable
+        && HasConnectedCameras
+        && !IsBusy
+        && !string.IsNullOrWhiteSpace(DestinationPath);
+
+    public string CameraStatusText
+    {
+        get => _cameraStatusText;
+        private set => SetField(ref _cameraStatusText, value);
+    }
+
+    public string CameraDetailText
+    {
+        get => _cameraDetailText;
+        private set
+        {
+            if (!SetField(ref _cameraDetailText, value)) return;
+            OnPropertyChanged(nameof(HasCameraDetail));
+        }
+    }
+
+    public bool HasCameraDetail => !string.IsNullOrWhiteSpace(_cameraDetailText);
+
+    public bool CameraAutoImport
+    {
+        get => _cameraAutoImport;
+        set
+        {
+            if (!SetField(ref _cameraAutoImport, value)) return;
+            SavePreferences();
+        }
+    }
+
+    public string CameraEventNamePreference
+    {
+        get => _cameraEventNamePreference;
+        set
+        {
+            if (!SetField(ref _cameraEventNamePreference, value)) return;
+            SavePreferences();
+        }
+    }
+
+    private void InitializeCameraWorkflow()
+    {
+        var preferences = _preferencesStore.Load();
+        _cameraAutoImport = preferences.EffectiveCameraAutoImport;
+        _cameraEventNamePreference = preferences.EffectiveCameraEventName;
+        UpdateCameraConnectionText();
+
+        _cameraDeviceService.DeviceConnected += OnCameraDeviceConnected;
+        _cameraDeviceService.DeviceDisconnected += OnCameraDeviceDisconnected;
+        PropertyChanged += OnCameraImportPropertyChanged;
+    }
+
+    private void DisposeCameraWorkflow()
+    {
+        PropertyChanged -= OnCameraImportPropertyChanged;
+        try
+        {
+            _cameraDeviceService.DeviceConnected -= OnCameraDeviceConnected;
+            _cameraDeviceService.DeviceDisconnected -= OnCameraDeviceDisconnected;
+            _cameraDeviceService.Dispose();
+        }
+        catch (Exception exception)
+        {
+            Trace.WriteLine($"Photo Organizer camera service disposal failed: {exception}");
+        }
+    }
+
+    private void OnCameraDeviceConnected(CameraDeviceInfo info) =>
+        PostUiTask("カメラ接続処理", () => HandleCameraConnectedAsync(info));
+
+    private void OnCameraDeviceDisconnected(string deviceId) =>
+        PostUiTask("カメラ切断処理", () => HandleCameraDisconnectedAsync(deviceId));
+
+    /// <summary>Test seam: InvokeHandleCameraConnected runs the same handler synchronously.</summary>
+    internal void InvokeHandleCameraConnected(CameraDeviceInfo info) =>
+        HandleCameraConnectedAsync(info).GetAwaiter().GetResult();
+
+    internal void InvokeHandleCameraDisconnected(string deviceId) =>
+        HandleCameraDisconnectedAsync(deviceId).GetAwaiter().GetResult();
+
+    private async Task HandleCameraConnectedAsync(CameraDeviceInfo info)
+    {
+        if (_disposed) return;
+
+        _connectedCameras.RemoveAll(existing => string.Equals(existing.DeviceId, info.DeviceId, StringComparison.Ordinal));
+        _connectedCameras.Add(info);
+        UpdateCameraConnectionText();
+        AppendLog($"カメラ接続: {info.Name} (シリアル: {info.Serial ?? "不明"})");
+        RaiseCameraCommandState();
+
+        var preferences = _preferencesStore.Load();
+        if (!preferences.EffectiveCameraAutoImport) return;
+
+        _pendingCameraAutoImports.RemoveAll(id => string.Equals(id, info.DeviceId, StringComparison.Ordinal));
+        _pendingCameraAutoImports.Add(info.DeviceId);
+        await DrainCameraAutoImportQueueAsync().ConfigureAwait(true);
+    }
+
+    private async Task HandleCameraDisconnectedAsync(string deviceId)
+    {
+        if (_disposed) return;
+
+        var removed = _connectedCameras.FirstOrDefault(
+            device => string.Equals(device.DeviceId, deviceId, StringComparison.Ordinal));
+        _connectedCameras.RemoveAll(device => string.Equals(device.DeviceId, deviceId, StringComparison.Ordinal));
+        _pendingCameraAutoImports.RemoveAll(id => string.Equals(id, deviceId, StringComparison.Ordinal));
+
+        if (removed is not null)
+        {
+            AppendLog($"カメラ切断: {removed.Name}");
+        }
+
+        if (string.Equals(_activeCameraImportDeviceId, deviceId, StringComparison.Ordinal))
+        {
+            AppendLog("取り込み中のカメラが切断されました。転送済みのファイルは次回再利用します。");
+            try
+            {
+                _importCancellation?.Cancel();
+            }
+            catch (Exception exception)
+            {
+                ReportOperationFailure("カメラ取り込みキャンセル", exception);
+            }
+        }
+
+        UpdateCameraConnectionText();
+        RaiseCameraCommandState();
+        await Task.CompletedTask.ConfigureAwait(true);
+    }
+
+    private void UpdateCameraConnectionText()
+    {
+        if (!CameraImportAvailable)
+        {
+            CameraStatusText = "カメラ: 未対応";
+            CameraDetailText = string.Empty;
+            return;
+        }
+
+        if (_connectedCameras.Count == 0)
+        {
+            if (!_isProcessing)
+            {
+                CameraStatusText = "カメラ: 未接続";
+                CameraDetailText = string.Empty;
+            }
+            return;
+        }
+
+        CameraStatusText = $"カメラ: 接続中 {string.Join("、", _connectedCameras.Select(device => device.Name))}";
+    }
+
+    private void OnCameraImportPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(IsBusy)) return;
+
+        var busy = IsBusy;
+        if (busy)
+        {
+            _cameraBusyObserved = true;
+            return;
+        }
+
+        var wasObserved = _cameraBusyObserved;
+        _cameraBusyObserved = false;
+        RaiseCameraCommandState();
+        if (wasObserved)
+        {
+            PostUiTask("カメラ自動取り込み", DrainCameraAutoImportQueueAsync);
+        }
+    }
+
+    private void RaiseCameraCommandState()
+    {
+        OnPropertyChanged(nameof(HasConnectedCameras));
+        OnPropertyChanged(nameof(CanImportFromCamera));
+    }
+
+    /// <summary>Manual entry point behind the「カメラから取り込む」button.</summary>
+    public async Task StartCameraImportAsync()
+    {
+        if (_disposed || IsBusy || _connectedCameras.Count == 0) return;
+        if (string.IsNullOrWhiteSpace(DestinationPath)) return;
+
+        var device = _connectedCameras[0];
+        var preferences = _preferencesStore.Load();
+        var eventName = !string.IsNullOrWhiteSpace(EventName)
+            ? EventName.Trim()
+            : preferences.EffectiveCameraEventName;
+        await RunCameraImportAsync(device, eventName, isAutomatic: false).ConfigureAwait(true);
+    }
+
+    private async Task DrainCameraAutoImportQueueAsync()
+    {
+        if (_drainingCameraQueue || _disposed) return;
+
+        _drainingCameraQueue = true;
+        try
+        {
+            while (_pendingCameraAutoImports.Count > 0)
+            {
+                if (_disposed || IsBusy) return;
+
+                var deviceId = _pendingCameraAutoImports[0];
+                var device = _connectedCameras.FirstOrDefault(
+                    candidate => string.Equals(candidate.DeviceId, deviceId, StringComparison.Ordinal));
+                if (device is null)
+                {
+                    _pendingCameraAutoImports.RemoveAt(0);
+                    continue;
+                }
+
+                var preferences = _preferencesStore.Load();
+                if (!preferences.EffectiveCameraAutoImport)
+                {
+                    _pendingCameraAutoImports.Clear();
+                    return;
+                }
+
+                // Resolve the stable device key lazily: it is only needed once a failure
+                // timestamp or an actual transfer exists, so connecting a camera never
+                // depends on it.
+                if (_cameraAutoFailureTimestamps.Count > 0)
+                {
+                    var suppressedKey = device.DeviceKey;
+                    if (_cameraAutoFailureTimestamps.TryGetValue(suppressedKey, out var failedAt)
+                        && DateTime.Now - failedAt < CameraAutoRetrySuppression)
+                    {
+                        AppendLog($"カメラ自動取り込みスキップ: 直前の失敗から10分以内です ({device.Name})。必要なら手動で取り込んでください。");
+                        _pendingCameraAutoImports.RemoveAt(0);
+                        continue;
+                    }
+                }
+
+                var validationMessage = GetCameraImportValidationMessage(preferences.EffectiveCameraEventName);
+                if (validationMessage is not null)
+                {
+                    AppendLog($"カメラ自動取り込みを保留: {validationMessage}");
+                    return;
+                }
+
+                _pendingCameraAutoImports.RemoveAt(0);
+                await RunCameraImportAsync(device, preferences.EffectiveCameraEventName, isAutomatic: true)
+                    .ConfigureAwait(true);
+            }
+        }
+        finally
+        {
+            _drainingCameraQueue = false;
+        }
+    }
+
+    private string? GetCameraImportValidationMessage(string eventName)
+    {
+        if (string.IsNullOrWhiteSpace(DestinationPath))
+        {
+            return "保存先が未設定です";
+        }
+
+        if (!Directory.Exists(DestinationPath))
+        {
+            return "保存先フォルダが見つかりません";
+        }
+
+        if (string.IsNullOrWhiteSpace(eventName)
+            || string.IsNullOrWhiteSpace(ImportCoordinator.SanitizeEventName(eventName.Trim())))
+        {
+            return "カメラ取り込みのイベント名にフォルダ名として使える文字を設定してください";
+        }
+
+        return null;
+    }
+
+    private async Task RunCameraImportAsync(CameraDeviceInfo device, string eventName, bool isAutomatic)
+    {
+        CancellationTokenSource importCancellation;
+        string destination;
+
+        lock (_importStartGate)
+        {
+            if (_disposed || IsBusy) return;
+            if (!IsCameraStillConnected(device.DeviceId)) return;
+
+            destination = DestinationPath;
+            importCancellation = new CancellationTokenSource();
+            _isProcessing = true;
+            _importCancellation = importCancellation;
+            _activeCameraImportDeviceId = device.DeviceId;
+            _activeCameraImportDeviceKey = null;
+        }
+
+        var failed = false;
+        var failureMessage = string.Empty;
+        try
+        {
+            ClearCompletion();
+            RaiseCommandState();
+            RaiseCameraCommandState();
+            CameraDetailText = $"{device.Name} から取り込んでいます";
+            SetProgressState("カメラのカタログを取得中…", indeterminate: true);
+            AppendLog($"カメラ取り込み開始{(isAutomatic ? "（自動）" : string.Empty)}: {device.Name}");
+
+            var validationMessage = GetCameraImportValidationMessage(eventName);
+            if (validationMessage is not null)
+            {
+                failed = true;
+                failureMessage = validationMessage;
+                AppendLog($"カメラ取り込み中止: {validationMessage}");
+                return;
+            }
+
+            IReadOnlyList<CameraItem> catalog;
+            try
+            {
+                catalog = await _cameraDeviceService
+                    .GetCatalogAsync(device.DeviceId, importCancellation.Token)
+                    .ConfigureAwait(true);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception exception)
+            {
+                failed = true;
+                failureMessage = "カメラのカタログを取得できませんでした。接続を確認してください。";
+                AppendLog($"カメラカタログ取得失敗: {exception.Message}");
+                return;
+            }
+
+            if (_disposed) return;
+            importCancellation.Token.ThrowIfCancellationRequested();
+            AppendLog($"カタログ取得: {catalog.Count} 件");
+
+            var deviceKey = device.DeviceKey;
+            _activeCameraImportDeviceKey = deviceKey;
+            var stagingStore = ResolveCameraStagingStore();
+            var ledgerStore = ResolveCameraLedgerStore();
+            var deviceRoot = stagingStore.GetDeviceRoot(deviceKey);
+
+            await Task.Run(() => stagingStore.PrepareDeviceRoot(deviceRoot), importCancellation.Token).ConfigureAwait(true);
+
+            var ledgerKeys = ledgerStore.Load().ToHashSet(StringComparer.Ordinal);
+            var ledger = new CameraImportLedger(ledgerKeys);
+            var planner = new CameraImportPlanner(_classifier);
+            var plan = await Task.Run(
+                () => planner.Plan(deviceRoot, deviceKey, catalog, ledger),
+                importCancellation.Token).ConfigureAwait(true);
+            foreach (var warning in plan.Warnings.Take(5)) AppendLog($"警告: {warning}");
+            if (plan.SkippedUnsupported > 0)
+            {
+                AppendLog($"対象外の形式をスキップ: {plan.SkippedUnsupported} 件");
+            }
+
+            var totalPlanned = plan.Batches.Sum(batch => batch.Items.Count);
+            if (totalPlanned == 0)
+            {
+                var nothingNew = plan.SkippedAlreadyImported > 0
+                    ? "新しい写真・動画はありません (すべて取り込み済み)"
+                    : "新しい写真・動画はありません";
+                CameraStatusText = $"カメラ: {nothingNew}";
+                CameraDetailText = string.Empty;
+                SetProgressState("待機中");
+                AppendLog($"カメラ取り込み: {nothingNew}");
+                return;
+            }
+
+            var copiedTotal = 0;
+            var existingTotal = 0;
+            var failedTotal = 0;
+            var lastBasePath = string.Empty;
+            var transferredCount = 0;
+            var transferTotalOverall = Math.Max(1, plan.Batches
+                .Sum(batch => batch.Items.Count(item => !item.AlreadyStaged)));
+
+            foreach (var batch in plan.Batches)
+            {
+                if (_disposed) return;
+                importCancellation.Token.ThrowIfCancellationRequested();
+                if (!IsCameraStillConnected(device.DeviceId))
+                {
+                    failed = true;
+                    failureMessage = "カメラが切断されました。転送済みのファイルは次回再利用します。";
+                    AppendLog("カメラ取り込み中止: カメラが切断されました。");
+                    return;
+                }
+
+                var remainingBytes = batch.Items
+                    .Where(item => !item.AlreadyStaged)
+                    .Sum(item => item.Item.Size);
+                if (!await HasStagingSpaceAsync(deviceRoot, remainingBytes).ConfigureAwait(true))
+                {
+                    failed = true;
+                    failureMessage = "ステージング領域の空き容量が不足しています。内蔵ストレージの空きを増やしてからやり直してください。";
+                    AppendLog("カメラ取り込み中止: ステージングの空き容量不足。");
+                    return;
+                }
+
+                var batchFailed = false;
+                foreach (var plannedItem in batch.Items)
+                {
+                    if (_disposed) return;
+                    importCancellation.Token.ThrowIfCancellationRequested();
+                    if (!IsCameraStillConnected(device.DeviceId))
+                    {
+                        failed = true;
+                        failureMessage = "カメラが切断されました。転送済みのファイルは次回再利用します。";
+                        AppendLog("カメラ取り込み中止: 転送中にカメラが切断されました。");
+                        return;
+                    }
+
+                    if (ledgerKeys.Contains(plannedItem.Key)) continue;
+                    if (IsVerifiedStagedFilePresent(plannedItem)) continue;
+
+                    transferredCount++;
+                    SetProgressState(
+                        $"カメラから転送中 {transferredCount}/{transferTotalOverall}",
+                        transferredCount,
+                        transferTotalOverall);
+
+                    var item = plannedItem.Item;
+                    var partialPath = stagingStore.CreatePartialPath(deviceRoot);
+                    var timeout = GetCameraTransferTimeout(item.Size);
+                    using var transferTimeout = CancellationTokenSource.CreateLinkedTokenSource(importCancellation.Token);
+                    transferTimeout.CancelAfter(timeout);
+
+                    CameraDownloadResult download;
+                    try
+                    {
+                        download = await _cameraDeviceService.DownloadAsync(
+                            device.DeviceId,
+                            item.ItemId,
+                            deviceRoot,
+                            Path.GetFileName(partialPath),
+                            transferTimeout.Token).ConfigureAwait(true);
+                    }
+                    catch (OperationCanceledException) when (!importCancellation.IsCancellationRequested)
+                    {
+                        failed = true;
+                        failureMessage = $"{item.Name} の転送がタイムアウトしました。カメラの接続を確認してやり直してください。";
+                        AppendLog($"転送タイムアウト: {item.RelativePath}");
+                        batchFailed = true;
+                        break;
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception exception)
+                    {
+                        failed = true;
+                        failureMessage = $"{item.Name} をカメラから転送できませんでした。接続を確認してやり直してください。";
+                        AppendLog($"転送失敗: {item.RelativePath} / {exception.Message}");
+                        batchFailed = true;
+                        break;
+                    }
+
+                    if (!string.Equals(
+                            PathSafety.Normalize(download.FilePath),
+                            PathSafety.Normalize(partialPath),
+                            _storageSessions.PathComparison))
+                    {
+                        failed = true;
+                        failureMessage = "カメラヘルパーが想定外の場所にファイルを書き出しました。安全のため中断しました。";
+                        AppendLog($"転送失敗: ヘルパー出力先が不正 ({download.FilePath})");
+                        batchFailed = true;
+                        break;
+                    }
+
+                    long actualSize;
+                    try
+                    {
+                        actualSize = new FileInfo(partialPath).Length;
+                    }
+                    catch (Exception exception)
+                    {
+                        failed = true;
+                        failureMessage = "転送したファイルを確認できませんでした。";
+                        AppendLog($"転送確認失敗: {item.RelativePath} / {exception.Message}");
+                        batchFailed = true;
+                        break;
+                    }
+
+                    if (actualSize <= 0 || actualSize != item.Size || download.Size != item.Size)
+                    {
+                        failed = true;
+                        failureMessage = $"{item.Name} の転送サイズが一致しませんでした。カメラの接続を確認してやり直してください。";
+                        AppendLog($"転送サイズ不一致: {item.RelativePath} (期待 {item.Size} / 実際 {actualSize})");
+                        batchFailed = true;
+                        break;
+                    }
+
+                    if (!stagingStore.TryFinalizePartial(partialPath, plannedItem.StagingPath, item.Size))
+                    {
+                        failed = true;
+                        failureMessage = "ステージングへの配置に失敗しました。ステージング領域の状態を確認してください。";
+                        AppendLog($"ステージング配置失敗: {item.RelativePath}");
+                        batchFailed = true;
+                        break;
+                    }
+                }
+
+                if (batchFailed) return;
+
+                var batchReady = batch.Items
+                    .Where(item => !ledgerKeys.Contains(item.Key))
+                    .All(IsVerifiedStagedFilePresent);
+                if (!batchReady)
+                {
+                    failed = true;
+                    failureMessage = "転送済みファイルの確認に失敗しました。ステージング領域の状態を確認してください。";
+                    AppendLog("カメラ取り込み中止: バッチの転送が揃いませんでした。");
+                    return;
+                }
+
+                ScanSessionResult scan;
+                try
+                {
+                    scan = await Task.Run(
+                        () => _coordinator.ScanStagedCameraFolder(deviceRoot, importCancellation.Token),
+                        importCancellation.Token).ConfigureAwait(true);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (NotImplementedException)
+                {
+                    throw;
+                }
+                catch (Exception exception)
+                {
+                    failed = true;
+                    failureMessage = "ステージングのスキャンに失敗しました。";
+                    AppendLog($"ステージングスキャン失敗: {exception.Message}");
+                    return;
+                }
+
+                if (!scan.IsReady || scan.Session is null)
+                {
+                    failed = true;
+                    failureMessage = "ステージングを安全に確認できませんでした。転送済みファイルは次回再利用します。";
+                    AppendLog($"ステージングスキャン失敗: {scan.Message}");
+                    return;
+                }
+
+                var session = scan.Session;
+                var progress = new Progress<ImportProgress>(update =>
+                {
+                    if (_disposed) return;
+                    try
+                    {
+                        ApplyImportProgress(update);
+                    }
+                    catch (Exception exception)
+                    {
+                        Trace.WriteLine($"Photo Organizer camera progress update failed: {exception}");
+                    }
+                });
+
+                ImportRunResult result;
+                try
+                {
+                    result = await _coordinator.ImportAsync(
+                        session,
+                        destination,
+                        eventName,
+                        progress,
+                        importCancellation.Token).ConfigureAwait(true);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (NotImplementedException)
+                {
+                    throw;
+                }
+                catch (Exception exception)
+                {
+                    failed = true;
+                    failureMessage = "保存先へのコピー中にエラーが発生しました。転送済みファイルは次回再利用します。";
+                    AppendLog($"カメラ取り込み失敗: {exception.Message}");
+                    return;
+                }
+
+                if (_disposed) return;
+                copiedTotal += result.Summary.Copied;
+                existingTotal += result.Summary.SkippedAlreadyBackedUp;
+                failedTotal += result.Summary.Failed;
+                if (!string.IsNullOrWhiteSpace(result.Summary.BasePath)) lastBasePath = result.Summary.BasePath;
+                foreach (var error in result.Summary.Errors.Take(5)) AppendLog($"エラー: {error}");
+
+                if (!result.IsSafeToReuse)
+                {
+                    failed = true;
+                    failureMessage = "保存先へのコピーまたは最終検証を完了できませんでした。転送済みファイルは次回再利用します。";
+                    AppendLog($"カメラ取り込み失敗: {result.Message}");
+                    return;
+                }
+
+                var plannedByPath = batch.Items
+                    .GroupBy(item => PathSafety.Normalize(item.StagingPath), _storageSessions.PathComparison == StringComparison.OrdinalIgnoreCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+                    .ToDictionary(group => group.Key, group => group.First(), _storageSessions.PathComparison == StringComparison.OrdinalIgnoreCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+                var ledgerChanged = false;
+                foreach (var file in session.Files)
+                {
+                    if (!plannedByPath.TryGetValue(PathSafety.Normalize(file), out var plannedItem)) continue;
+                    if (ledgerKeys.Add(plannedItem.Key))
+                    {
+                        ledgerChanged = true;
+                    }
+                }
+
+                if (ledgerChanged && !ledgerStore.Save(ledgerKeys, out var ledgerError))
+                {
+                    AppendLog($"警告: 取り込み済み台帳を保存できませんでした ({ledgerError})。保存先の照合で重複は防がれますが、次回転送が増える場合があります。");
+                }
+
+                foreach (var file in session.Files)
+                {
+                    if (!stagingStore.TryDeleteStagedFile(file))
+                    {
+                        AppendLog($"警告: 検証済みファイルをステージングから削除できませんでした: {file}");
+                    }
+                }
+            }
+
+            if (_disposed) return;
+            var summary = $"コピー {copiedTotal} / 既存一致 {existingTotal} / 失敗 {failedTotal}";
+            CameraStatusText = $"カメラ: {summary}、保存先 {lastBasePath}";
+            CameraDetailText = string.Empty;
+            SetProgressState("カメラ取り込み完了");
+            AppendLog($"カメラ取り込み完了: {summary}、保存先 {lastBasePath}");
+        }
+        catch (OperationCanceledException)
+        {
+            if (_disposed) return;
+            failed = true;
+            failureMessage = "カメラ取り込みをキャンセルしました。転送済みファイルは次回再利用します。";
+            CameraDetailText = string.Empty;
+            SetProgressState("カメラ取り込みキャンセル");
+            AppendLog("カメラ取り込みをキャンセルしました。転送済みファイルはステージングに残っています。");
+        }
+        catch (NotImplementedException)
+        {
+            if (_disposed) return;
+            failed = true;
+            failureMessage = "この環境の取り込みエンジンがカメラ取り込みに未対応です。";
+            CameraDetailText = string.Empty;
+            SetProgressState("カメラ取り込み失敗");
+            AppendLog("カメラ取り込み失敗: 取り込みエンジン側の実装が未完了です。");
+        }
+        catch (Exception exception)
+        {
+            if (_disposed)
+            {
+                Trace.WriteLine($"Photo Organizer camera import failed after disposal: {exception}");
+                return;
+            }
+
+            failed = true;
+            failureMessage = "カメラ取り込み中に予期しないエラーが発生しました。転送済みファイルは次回再利用します。";
+            CameraDetailText = string.Empty;
+            SetProgressState("カメラ取り込み失敗");
+            AppendLog($"カメラ取り込み失敗（予期しないエラー）: {exception.Message}");
+        }
+        finally
+        {
+            string? failureDeviceKey;
+            lock (_importStartGate)
+            {
+                if (ReferenceEquals(_importCancellation, importCancellation))
+                {
+                    _importCancellation = null;
+                    _isProcessing = false;
+                }
+                failureDeviceKey = _activeCameraImportDeviceKey;
+                _activeCameraImportDeviceId = null;
+                _activeCameraImportDeviceKey = null;
+            }
+
+            importCancellation.Dispose();
+
+            if (failed && !string.IsNullOrWhiteSpace(failureMessage) && !_disposed)
+            {
+                CameraDetailText = failureMessage;
+            }
+
+            if (failed && isAutomatic && !string.IsNullOrWhiteSpace(failureDeviceKey))
+            {
+                _cameraAutoFailureTimestamps[failureDeviceKey] = DateTime.Now;
+            }
+
+            if (!_disposed)
+            {
+                UpdateCameraConnectionText();
+                RaiseCommandState();
+                RaiseCameraCommandState();
+                // Busy is released here, so queued cameras can start immediately. The
+                // SD import path cannot touch this partial; its completion is observed
+                // through the IsBusy property watcher instead.
+                await DrainCameraAutoImportQueueAsync().ConfigureAwait(true);
+            }
+        }
+    }
+
+    private bool IsCameraStillConnected(string deviceId) =>
+        _connectedCameras.Any(device => string.Equals(device.DeviceId, deviceId, StringComparison.Ordinal));
+
+    private bool IsVerifiedStagedFilePresent(CameraPlannedItem plannedItem)
+    {
+        try
+        {
+            var info = new FileInfo(plannedItem.StagingPath);
+            return info.Exists && info.Length == plannedItem.Item.Size;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task<bool> HasStagingSpaceAsync(string deviceRoot, long neededBytes)
+    {
+        return await Task.Run(() =>
+        {
+            try
+            {
+                var fullRoot = Path.GetFullPath(deviceRoot);
+                var drive = new DriveInfo(Path.GetPathRoot(fullRoot) ?? fullRoot);
+                return drive.AvailableFreeSpace >= neededBytes + CameraStagingHeadroomBytes;
+            }
+            catch
+            {
+                // When the free space cannot be measured, do not gamble with a large USB transfer.
+                return false;
+            }
+        }).ConfigureAwait(true);
+    }
+
+    private static TimeSpan GetCameraTransferTimeout(long sizeBytes)
+    {
+        var seconds = Math.Max(1.0, (double)sizeBytes / CameraTransferFloorBytesPerSecond) * 3.0 + 30.0;
+        var timeout = TimeSpan.FromSeconds(seconds);
+        if (timeout < CameraTransferMinimumTimeout) return CameraTransferMinimumTimeout;
+        if (timeout > CameraTransferMaximumTimeout) return CameraTransferMaximumTimeout;
+        return timeout;
+    }
+
+    private CameraImportLedgerStore ResolveCameraLedgerStore() =>
+        _cameraLedgerStore ??= new CameraImportLedgerStore();
+
+    private CameraStagingStore ResolveCameraStagingStore() =>
+        _cameraStagingStore ??= new CameraStagingStore();
+}

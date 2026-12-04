@@ -173,6 +173,32 @@
             </Grid>
           </StackPanel>
 
+          <StackPanel IsVisible="{Binding CameraImportAvailable}" Spacing="5">
+            <Label Classes="fieldLabel"
+                   Target="CameraImportButton"
+                   Content="カメラ (USB接続)" />
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+              <Border Classes="soft" Padding="9,7">
+                <StackPanel Spacing="3">
+                  <TextBlock Text="{Binding CameraStatusText}"
+                             TextWrapping="Wrap"
+                             AutomationProperties.Name="カメラ接続状態" />
+                  <TextBlock IsVisible="{Binding HasCameraDetail}"
+                             Text="{Binding CameraDetailText}"
+                             Classes="caption"
+                             TextWrapping="Wrap" />
+                </StackPanel>
+              </Border>
+              <Button x:Name="CameraImportButton"
+                      Grid.Column="1" Content="カメラから取り込む"
+                      Click="CameraImport_Click"
+                      IsEnabled="{Binding CanImportFromCamera}"
+                      VerticalAlignment="Top"
+                      TabIndex="10"
+                      AutomationProperties.Name="カメラから取り込む" />
+            </Grid>
+          </StackPanel>
+
           <StackPanel Spacing="5">
             <Label Classes="fieldLabel"
                    Target="DestinationTextBox"

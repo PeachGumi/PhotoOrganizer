@@ -17,6 +17,9 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
     private readonly List<string> _logLines = [];
     private readonly List<string> _pendingCards = [];
     private readonly object _importStartGate = new();
+    private readonly ICameraDeviceService _cameraDeviceService = new NullCameraDeviceService();
+    private CameraImportLedgerStore? _cameraLedgerStore;
+    private CameraStagingStore? _cameraStagingStore;
 
     private MediaClassifier _classifier;
     private ImportCoordinator _coordinator;
@@ -84,13 +87,19 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
         StorageSessionTracker storageSessions,
         CameraCardRootResolver cardRoots,
         IStorageEjectService storageEjectService,
-        IAppPreferencesStore preferencesStore)
+        IAppPreferencesStore preferencesStore,
+        ICameraDeviceService? cameraDeviceService = null,
+        CameraImportLedgerStore? cameraLedgerStore = null,
+        CameraStagingStore? cameraStagingStore = null)
     {
         _volumeProvider = volumeProvider;
         _storageSessions = storageSessions;
         _cardRoots = cardRoots;
         _storageEjectService = storageEjectService;
         _preferencesStore = preferencesStore;
+        _cameraDeviceService = cameraDeviceService ?? new NullCameraDeviceService();
+        _cameraLedgerStore = cameraLedgerStore;
+        _cameraStagingStore = cameraStagingStore;
 
         var preferences = _preferencesStore.Load();
         _destinationPath = preferences.DestinationPath;
@@ -101,6 +110,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
 
         _storageSessions.VolumeMounted += OnVolumeMounted;
         _storageSessions.VolumeRemoved += OnVolumeRemoved;
+        InitializeCameraWorkflow();
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -731,7 +741,9 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
     {
         var preferences = new AppPreferences(
             DestinationPath,
-            MediaClassifier.ParseRawExtensions(RawExtensionsText));
+            MediaClassifier.ParseRawExtensions(RawExtensionsText),
+            CameraAutoImport,
+            CameraEventNamePreference);
         if (!_preferencesStore.Save(preferences, out var error) && !string.IsNullOrWhiteSpace(error))
         {
             AppendLog($"設定保存失敗: {error}");
@@ -792,5 +804,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
         {
             Trace.WriteLine($"Photo Organizer import cancellation during disposal failed: {exception}");
         }
+
+        DisposeCameraWorkflow();
     }
 }

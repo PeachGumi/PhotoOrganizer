@@ -338,6 +338,14 @@ jobs:
             cp "$app_icon" "$resources/PhotoOrganizer.icns"
             test -s "$resources/PhotoOrganizer.icns"
 
+            # macOS カメラヘルパーは publish 出力経由で Contents/MacOS に入る。
+            # ImageCaptureCore 連携は実機依存なので、少なくとも存在と Mach-O であることを検査する。
+            camera_helper="$macos/photoorganizer-camera-helper"
+            if [[ ! -f "$camera_helper" ]] || ! file "$camera_helper" | grep -q 'Mach-O'; then
+              echo "::error::photoorganizer-camera-helper missing or not Mach-O in $macos"
+              exit 1
+            fi
+
             cat > "$contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -4,11 +4,26 @@ namespace PhotoOrganizer.App;
 
 public sealed record AppPreferences(
     string DestinationPath,
-    string[] RawExtensions)
+    string[] RawExtensions,
+    bool? CameraAutoImport = null,
+    string? CameraEventName = null)
 {
+    public const bool DefaultCameraAutoImport = true;
+    public const string DefaultCameraEventName = "カメラ取り込み";
+
+    /// <summary>Effective value: older settings files predate the field and deserialize as null.</summary>
+    public bool EffectiveCameraAutoImport => CameraAutoImport ?? DefaultCameraAutoImport;
+
+    /// <summary>Effective value: falls back when missing, or when the user left it blank.</summary>
+    public string EffectiveCameraEventName => string.IsNullOrWhiteSpace(CameraEventName)
+        ? DefaultCameraEventName
+        : CameraEventName!;
+
     public static AppPreferences Default => new(
         Environment.GetFolderPath(Environment.SpecialFolder.MyPictures),
-        MediaClassifier.DefaultRawExtensions.ToArray());
+        MediaClassifier.DefaultRawExtensions.ToArray(),
+        CameraAutoImport: DefaultCameraAutoImport,
+        CameraEventName: DefaultCameraEventName);
 }
 
 public interface IAppPreferencesStore
