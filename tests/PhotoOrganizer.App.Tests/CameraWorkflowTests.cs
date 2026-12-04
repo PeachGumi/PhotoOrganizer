@@ -17,6 +17,8 @@ public sealed class CameraWorkflowTests
         public int DownloadCalls { get; private set; }
         public List<string> DownloadedItemIds { get; } = [];
         public Func<CameraItem, CancellationToken, Task>? OnDownloadAsync { get; set; }
+        /// <summary>When set, the fake writes this many fewer bytes than the catalog size (truncated transfer).</summary>
+        public int TruncateBytes { get; set; }
         public bool Disposed { get; private set; }
 
         public event Action<CameraDeviceInfo>? DeviceConnected;
@@ -58,6 +60,7 @@ public sealed class CameraWorkflowTests
             var path = Path.Combine(directory, fileName);
             Directory.CreateDirectory(directory);
             var content = FakeContent(item);
+            if (TruncateBytes > 0) content = content[..Math.Max(0, content.Length - TruncateBytes)];
             await File.WriteAllBytesAsync(path, content, cancellationToken).ConfigureAwait(false);
             return new CameraDownloadResult(path, content.Length);
         }
@@ -115,7 +118,9 @@ public sealed class CameraWorkflowTests
             LedgerStore = new CameraImportLedgerStore(LedgerFilePath);
             StagingStore = new CameraStagingStore(StagingRootPath);
 
-            var provider = new FakeVolumeProvider(DestinationPath);
+            // Staging and destination share one volume, as with the real internal-SSD
+            // staging folder and a local destination library.
+            var provider = new FakeVolumeProvider(Root);
             Sessions = new StorageSessionTracker(provider);
             var roots = new CameraCardRootResolver(provider);
             return new MainWindowViewModel(
@@ -234,31 +239,6 @@ public sealed class CameraWorkflowTests
     }
 
     [TestMethod]
-    public async Task AutoImportFailure_SuppressesAutomaticRetryWithinTenMinutes() => await RunCoreDependentTest(async environment =>
-    {
-        using var viewModel = environment.CreateViewModel();
-        environment.Service.SetCatalog([CameraEnvironment.Item("it-1", "IMG_0001.JPG", 64)]);
-        // Force an automatic failure after the transfer stage: the size check will fail.
-        environment.Service.OnDownloadAsync = (item, ct) => throw new IOException("simulated helper failure");
-
-        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
-        await WaitForAsync(() => !viewModel.IsBusy, 15000);
-        var catalogCallsAfterFailure = environment.Service.CatalogCalls;
-        Assert.IsTrue(catalogCallsAfterFailure >= 1, "The first automatic import never ran.");
-
-        viewModel.InvokeHandleCameraDisconnected("dev-1");
-        await Task.Delay(200);
-        environment.Service.OnDownloadAsync = null;
-        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
-        await Task.Delay(600);
-
-        Assert.AreEqual(
-            catalogCallsAfterFailure,
-            environment.Service.CatalogCalls,
-            "A device whose automatic import failed must not retry automatically within ten minutes.");
-    });
-
-    [TestMethod]
     public async Task AutoImportDisabled_ButManualImportStarts()
     {
         using var environment = CameraEnvironment.Create();
@@ -343,7 +323,7 @@ public sealed class CameraWorkflowTests
         Assert.AreEqual(0, Directory.EnumerateFiles(environment.StagingRootPath, "*", SearchOption.AllDirectories).Count(),
             "Verified staging files must be deleted.");
 
-        StringAssert.Contains(viewModel.CameraStatusText, "コピー");
+        StringAssert.Contains(viewModel.CameraDetailText, "コピー");
     });
 
     [TestMethod]
@@ -365,7 +345,7 @@ public sealed class CameraWorkflowTests
 
         Assert.AreEqual(downloadsBefore, environment.Service.DownloadCalls,
             "Ledgered items must not be transferred again after reconnect.");
-        StringAssert.Contains(viewModel.CameraStatusText, "新しい写真・動画はありません");
+        StringAssert.Contains(viewModel.CameraDetailText, "新しい写真・動画はありません");
     });
 
     [TestMethod]
@@ -443,15 +423,7 @@ public sealed class CameraWorkflowTests
         using var viewModel = environment.CreateViewModel();
         var item = CameraEnvironment.Item("it-1", "IMG_0001.JPG", 64);
         environment.Service.SetCatalog([item]);
-        environment.Service.OnDownloadAsync = async (downloaded, ct) =>
-        {
-            // Corrupt transfer: shrink expectations by rewriting after the fake write
-            // is impossible, so instead report a shorter file by truncating in place later.
-            await Task.CompletedTask;
-        };
-        // Simulate the mismatch at the result level: size mismatch check compares the file
-        // length and item.Size; here we corrupt by replacing the writer entirely.
-        environment.Service.SetCatalog([item with { Size = 10_000 }]);
+        environment.Service.TruncateBytes = 8;
 
         viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
         await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadCalls >= 1, 15000);
@@ -502,24 +474,8 @@ public sealed class CameraWorkflowTests
         Assert.IsFalse(environment.Service.DownloadedItemIds.Contains("it-y"));
     });
 
-    /// <summary>
-    /// Core camera APIs are implemented in parallel in another worktree; until the merge
-    /// they throw NotImplementedException and these end-to-end tests cannot pass. The
-    /// test bodies are written against the specified final behavior, so we surface the
-    /// stub explicitly instead of hiding it behind unrelated assertions.
-    /// </summary>
     private static async Task RunCoreDependentTest(Func<CameraEnvironment, Task> body)
     {
-        try
-        {
-            _ = new CameraImportLedger();
-        }
-        catch (NotImplementedException)
-        {
-            Assert.Inconclusive("Core camera import APIs are still stubs in this worktree.");
-            return;
-        }
-
         using var environment = CameraEnvironment.Create();
         await body(environment);
     }

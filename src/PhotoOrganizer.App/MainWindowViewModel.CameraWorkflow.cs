@@ -5,7 +5,6 @@ namespace PhotoOrganizer.App;
 
 public sealed partial class MainWindowViewModel
 {
-    private static readonly TimeSpan CameraAutoRetrySuppression = TimeSpan.FromMinutes(10);
     private const long CameraStagingHeadroomBytes = 1L * 1024 * 1024 * 1024;
     private const long CameraTransferFloorBytesPerSecond = 1L * 1024 * 1024;
     private static readonly TimeSpan CameraTransferMinimumTimeout = TimeSpan.FromMinutes(1);
@@ -13,13 +12,11 @@ public sealed partial class MainWindowViewModel
 
     private readonly List<CameraDeviceInfo> _connectedCameras = [];
     private readonly List<string> _pendingCameraAutoImports = [];
-    private readonly Dictionary<string, DateTime> _cameraAutoFailureTimestamps = new(StringComparer.Ordinal);
     private string _cameraStatusText = "カメラ: 未接続";
     private string _cameraDetailText = string.Empty;
     private bool _cameraAutoImport = AppPreferences.DefaultCameraAutoImport;
     private string _cameraEventNamePreference = AppPreferences.DefaultCameraEventName;
     private string? _activeCameraImportDeviceId;
-    private string? _activeCameraImportDeviceKey;
     private bool _cameraBusyObserved;
     private bool _drainingCameraQueue;
 
@@ -173,8 +170,8 @@ public sealed partial class MainWindowViewModel
         {
             if (!_isProcessing)
             {
+                // Keep the last result/failure text visible after the camera is unplugged.
                 CameraStatusText = "カメラ: 未接続";
-                CameraDetailText = string.Empty;
             }
             return;
         }
@@ -249,21 +246,6 @@ public sealed partial class MainWindowViewModel
                     return;
                 }
 
-                // Resolve the stable device key lazily: it is only needed once a failure
-                // timestamp or an actual transfer exists, so connecting a camera never
-                // depends on it.
-                if (_cameraAutoFailureTimestamps.Count > 0)
-                {
-                    var suppressedKey = device.DeviceKey;
-                    if (_cameraAutoFailureTimestamps.TryGetValue(suppressedKey, out var failedAt)
-                        && DateTime.Now - failedAt < CameraAutoRetrySuppression)
-                    {
-                        AppendLog($"カメラ自動取り込みスキップ: 直前の失敗から10分以内です ({device.Name})。必要なら手動で取り込んでください。");
-                        _pendingCameraAutoImports.RemoveAt(0);
-                        continue;
-                    }
-                }
-
                 var validationMessage = GetCameraImportValidationMessage(preferences.EffectiveCameraEventName);
                 if (validationMessage is not null)
                 {
@@ -318,7 +300,6 @@ public sealed partial class MainWindowViewModel
             _isProcessing = true;
             _importCancellation = importCancellation;
             _activeCameraImportDeviceId = device.DeviceId;
-            _activeCameraImportDeviceKey = null;
         }
 
         var failed = false;
@@ -362,7 +343,6 @@ public sealed partial class MainWindowViewModel
             AppendLog($"カタログ取得: {catalog.Count} 件");
 
             var deviceKey = device.DeviceKey;
-            _activeCameraImportDeviceKey = deviceKey;
             var stagingStore = ResolveCameraStagingStore();
             var ledgerStore = ResolveCameraLedgerStore();
             var deviceRoot = stagingStore.GetDeviceRoot(deviceKey);
@@ -387,8 +367,7 @@ public sealed partial class MainWindowViewModel
                 var nothingNew = plan.SkippedAlreadyImported > 0
                     ? "新しい写真・動画はありません (すべて取り込み済み)"
                     : "新しい写真・動画はありません";
-                CameraStatusText = $"カメラ: {nothingNew}";
-                CameraDetailText = string.Empty;
+                CameraDetailText = nothingNew;
                 SetProgressState("待機中");
                 AppendLog($"カメラ取り込み: {nothingNew}");
                 return;
@@ -547,10 +526,6 @@ public sealed partial class MainWindowViewModel
                         importCancellation.Token).ConfigureAwait(true);
                 }
                 catch (OperationCanceledException) { throw; }
-                catch (NotImplementedException)
-                {
-                    throw;
-                }
                 catch (Exception exception)
                 {
                     failed = true;
@@ -592,10 +567,6 @@ public sealed partial class MainWindowViewModel
                         importCancellation.Token).ConfigureAwait(true);
                 }
                 catch (OperationCanceledException) { throw; }
-                catch (NotImplementedException)
-                {
-                    throw;
-                }
                 catch (Exception exception)
                 {
                     failed = true;
@@ -648,8 +619,7 @@ public sealed partial class MainWindowViewModel
 
             if (_disposed) return;
             var summary = $"コピー {copiedTotal} / 既存一致 {existingTotal} / 失敗 {failedTotal}";
-            CameraStatusText = $"カメラ: {summary}、保存先 {lastBasePath}";
-            CameraDetailText = string.Empty;
+            CameraDetailText = $"前回の取り込み: {summary}、保存先 {lastBasePath}";
             SetProgressState("カメラ取り込み完了");
             AppendLog($"カメラ取り込み完了: {summary}、保存先 {lastBasePath}");
         }
@@ -661,15 +631,6 @@ public sealed partial class MainWindowViewModel
             CameraDetailText = string.Empty;
             SetProgressState("カメラ取り込みキャンセル");
             AppendLog("カメラ取り込みをキャンセルしました。転送済みファイルはステージングに残っています。");
-        }
-        catch (NotImplementedException)
-        {
-            if (_disposed) return;
-            failed = true;
-            failureMessage = "この環境の取り込みエンジンがカメラ取り込みに未対応です。";
-            CameraDetailText = string.Empty;
-            SetProgressState("カメラ取り込み失敗");
-            AppendLog("カメラ取り込み失敗: 取り込みエンジン側の実装が未完了です。");
         }
         catch (Exception exception)
         {
@@ -687,7 +648,6 @@ public sealed partial class MainWindowViewModel
         }
         finally
         {
-            string? failureDeviceKey;
             lock (_importStartGate)
             {
                 if (ReferenceEquals(_importCancellation, importCancellation))
@@ -695,9 +655,7 @@ public sealed partial class MainWindowViewModel
                     _importCancellation = null;
                     _isProcessing = false;
                 }
-                failureDeviceKey = _activeCameraImportDeviceKey;
                 _activeCameraImportDeviceId = null;
-                _activeCameraImportDeviceKey = null;
             }
 
             importCancellation.Dispose();
@@ -705,11 +663,6 @@ public sealed partial class MainWindowViewModel
             if (failed && !string.IsNullOrWhiteSpace(failureMessage) && !_disposed)
             {
                 CameraDetailText = failureMessage;
-            }
-
-            if (failed && isAutomatic && !string.IsNullOrWhiteSpace(failureDeviceKey))
-            {
-                _cameraAutoFailureTimestamps[failureDeviceKey] = DateTime.Now;
             }
 
             if (!_disposed)
