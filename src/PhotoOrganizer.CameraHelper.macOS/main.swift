@@ -173,24 +173,36 @@ final class HelperEngine: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDeleg
     private var queue: [PendingRequest] = []
     private var active: PendingRequest?
     private var activeDownloadTarget: DownloadTarget?
-    private var catalogTimeoutTimer: Timer?
     private let catalogTimeoutSeconds: TimeInterval = 90
+    /// ダウンロードの進捗停滞を監視するポーリングタイマ (開始・カタログ待ち・転送停滞を一本で管理)。
+    private var watchdogTimer: Timer?
+    /// 親プロセス消失を検知するタイマ (stdin が EOF しない経路の保険)。
+    private var parentWatchTimer: Timer?
 
     // MARK: 起動
 
     func start() {
         browser.delegate = self
-        // browsedDeviceTypeMask は「カメラ | ローカル | リモート」のビットマスク。
+        // browsedDeviceTypeMask は「カメラ | ローカル」のビットマスク。
         // NS_ENUM インポートのため rawValue 同士を整数で合成する。値は ICDevice.h の
-        // 固定公開値 (camera=0x1, local=0x100, remote=0xFE00)。
+        // 固定公開値 (camera=0x1, local=0x100)。
+        // 読み取り専用ポリシーとして USB/FireWire 直結 (local) のみをブラウズし、
+        // ネットワーク共有 (shared=0x200) / Bonjour (0x400) / Bluetooth (0x800) は含めない。
         let maskBits: UInt = ICDeviceTypeMask.camera.rawValue |
-            ICDeviceLocationTypeMask.local.rawValue |
-            ICDeviceLocationTypeMask.shared.rawValue |
-            ICDeviceLocationTypeMask.bonjour.rawValue |
-            ICDeviceLocationTypeMask.bluetooth.rawValue
+            ICDeviceLocationTypeMask.local.rawValue
         browser.browsedDeviceTypeMask = ICDeviceTypeMask(rawValue: maskBits) ?? ICDeviceTypeMask.camera
         browser.start()
         emit(["type": "ready", "version": "1"])
+        // 親消失検知: 通常は親の終了で stdin パイプが閉じ EOF になるが、パイプの複製が
+        // 残る経路では EOF しない。親が死ぬと getppid() は 1 (launchd) に変わるので、
+        // それを検知して EOF と同じ shutdown 経路に入る。子プロセスの孤児化を防ぐ。
+        parentWatchTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self = self, !self.exiting else { return }
+            if getppid() == 1 {
+                logLine("parent process gone; shutting down")
+                self.notifyStdinEOF()
+            }
+        }
     }
 
     // MARK: stdin EOF / 終了処理
@@ -406,15 +418,81 @@ final class HelperEngine: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDeleg
 
     // MARK: catalog
 
-    private func startCatalog(state: DeviceState) {
-        // 90秒タイムアウト (openSession + 完全カタログ待ちの合計)。
-        catalogTimeoutTimer?.invalidate()
-        catalogTimeoutTimer = Timer.scheduledTimer(withTimeInterval: catalogTimeoutSeconds, repeats: false) { [weak self] _ in
-            guard let self = self else { return }
-            if let current = self.active, !current.completed, case .catalog = current.kind {
-                self.completeActive(code: "timeout", message: "content catalog not ready within \(Int(self.catalogTimeoutSeconds))s")
-            }
+    // MARK: リクエスト監視 (開始 / 停滞タイムアウト)
+
+    /// 転送停滞とみなす無進捗時間。カメラ転送の途中で止まったとき、
+    /// キュー全体が永久に塞がれるのを防ぐ。通常速度であれば間に合う余裕を持たせる。
+    private let stallTimeoutSeconds: TimeInterval = 45
+
+    private func startWatchdog() {
+        watchdogTimer?.invalidate()
+        // active 開始時刻と進捗ベースラインは呼び出し側が設定済みの前提。
+        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.checkActiveWatchdog()
         }
+    }
+
+    /// 1秒ごとの監視: catalog は開始からの総時間、download は出力ファイルの成長停滞を見る。
+    private func checkActiveWatchdog() {
+        guard let current = active, !current.completed else { return }
+        let now = Date()
+        switch current.kind {
+        case .catalog:
+            if now.timeIntervalSince(activeStartedAt) >= catalogTimeoutSeconds {
+                completeActive(code: "timeout", message: "content catalog not ready within \(Int(catalogTimeoutSeconds))s")
+            }
+        case .download(_, let directory, let fileName):
+            let size = transferOutputSize(directory: directory, fileName: fileName)
+            if size >= 0, size != lastTransferSize {
+                lastTransferSize = size
+                lastTransferProgressAt = now
+                return
+            }
+            if size >= 0, now.timeIntervalSince(lastTransferProgressAt) < stallTimeoutSeconds {
+                return
+            }
+            if size < 0, now.timeIntervalSince(activeStartedAt) < stallTimeoutSeconds {
+                // 出力ファイルがまだ現れていない (セッション確立中等)。猶予内は待つ。
+                return
+            }
+            // 停滞: SDK の cancelDownload にキャンセルを委ね、既存の timeout で失敗確定する。
+            // キャンセル完了の didDownloadFile は completed 済みなので二重応答にならない。
+            if let state = devices[current.deviceId] {
+                state.device.cancelDownload()
+            }
+            completeActive(code: "timeout", message: "download stalled (no progress for \(Int(stallTimeoutSeconds))s); cancelled")
+        }
+    }
+
+    /// ダウンロード出力ファイルの現在サイズ。overwrite=false で別名に逃げた場合も
+    /// 開始時刻以降に作られた同名ベースのファイルを拾う。見つからなければ -1。
+    private func transferOutputSize(directory: String, fileName: String) -> Int64 {
+        let basePath = (directory as NSString).appendingPathComponent(fileName)
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: basePath),
+           let size = attrs[.size] as? NSNumber {
+            return size.int64Value
+        }
+        let stem = (fileName as NSString).deletingPathExtension
+        let ext = (fileName as NSString).pathExtension
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory) else {
+            return -1
+        }
+        var found: Int64 = -1
+        for entry in entries where entry.hasPrefix(stem) && (ext.isEmpty || entry.hasSuffix("." + ext)) && entry != fileName {
+            let full = (directory as NSString).appendingPathComponent(entry)
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: full),
+                  let created = attrs[.creationDate] as? Date,
+                  created.timeIntervalSince(activeStartedAt) > -2.0,
+                  let size = attrs[.size] as? NSNumber else { continue }
+            found = max(found, size.int64Value)
+        }
+        return found
+    }
+
+    private func startCatalog(state: DeviceState) {
+        activeStartedAt = Date()
+        // 90秒タイムアウト (openSession + 完全カタログ待ちの合計)。ポーリングタイマで監視する。
+        startWatchdog()
 
         if state.sessionOpen {
             if state.contentCatalogReady, let current = active {
@@ -463,6 +541,11 @@ final class HelperEngine: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDeleg
         markActiveCompleted()
     }
 
+    /// active リクエストの開始時刻と転送進捗ベースライン (watchdog 用)。
+    private var activeStartedAt = Date()
+    private var lastTransferSize: Int64 = -1
+    private var lastTransferProgressAt = Date()
+
     // MARK: download
 
     private func startDownload(state: DeviceState, itemId: String, directory: String, fileName: String) {
@@ -503,6 +586,12 @@ final class HelperEngine: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDeleg
             ICDownloadOption.deleteAfterSuccessfulDownload: false,
             ICDownloadOption.sidecarFiles: false,
         ]
+        // 停滞監視: requestDownloadFile は成功時コールバックしか保証しないため、
+        // 転送が止まったまま戻らない経路を watchdog で打ち切る。
+        activeStartedAt = Date()
+        lastTransferSize = -1
+        lastTransferProgressAt = Date()
+        startWatchdog()
         state.device.requestDownloadFile(
             cameraFile,
             options: options,
@@ -564,8 +653,8 @@ final class HelperEngine: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDeleg
     }
 
     private func finishActive() {
-        catalogTimeoutTimer?.invalidate()
-        catalogTimeoutTimer = nil
+        watchdogTimer?.invalidate()
+        watchdogTimer = nil
         active = nil
         activeDownloadTarget = nil
         pumpQueue()
@@ -636,14 +725,13 @@ final class ListOnceDelegate: NSObject, ICDeviceBrowserDelegate {
 
     func start() {
         browser.delegate = self
-        // browsedDeviceTypeMask は「カメラ | ローカル | リモート」のビットマスク。
+        // browsedDeviceTypeMask は「カメラ | ローカル」のビットマスク。
         // NS_ENUM インポートのため rawValue 同士を整数で合成する。値は ICDevice.h の
-        // 固定公開値 (camera=0x1, local=0x100, remote=0xFE00)。
+        // 固定公開値 (camera=0x1, local=0x100)。
+        // 読み取り専用ポリシーとして USB/FireWire 直結 (local) のみをブラウズし、
+        // ネットワーク共有 (shared=0x200) / Bonjour (0x400) / Bluetooth (0x800) は含めない。
         let maskBits: UInt = ICDeviceTypeMask.camera.rawValue |
-            ICDeviceLocationTypeMask.local.rawValue |
-            ICDeviceLocationTypeMask.shared.rawValue |
-            ICDeviceLocationTypeMask.bonjour.rawValue |
-            ICDeviceLocationTypeMask.bluetooth.rawValue
+            ICDeviceLocationTypeMask.local.rawValue
         browser.browsedDeviceTypeMask = ICDeviceTypeMask(rawValue: maskBits) ?? ICDeviceTypeMask.camera
         browser.start()
         emit(["type": "log", "message": "list-once: browsing for \(timeoutSeconds)s"])
