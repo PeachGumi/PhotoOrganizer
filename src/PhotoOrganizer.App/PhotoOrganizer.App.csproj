@@ -21,4 +21,48 @@
   <ItemGroup>
     <InternalsVisibleTo Include="PhotoOrganizer.App.Tests" />
   </ItemGroup>
+
+  <!--
+    macOS カメラヘルパー (photoorganizer-camera-helper) のビルド統合。
+    ビルドホストが macOS のときだけ ImageCaptureCore 製の Swift ヘルパーを swiftc で
+    コンパイルし、$(OutDir) と publish 出力の両方へ実行権付きで同梱する。
+    Windows / Linux ホストでは何もしない (カメラ機能は実行時に無効化される)。
+    ヘルパーのビルドが失敗した場合は Exec が非0でビルドエラーになる。
+  -->
+  <!-- macOS ホスト判定: SystemVersion.plist は macOS にのみ存在する。
+       (RuntimeInformation::IsOSPlatform(OSPlatform.OSX) は MSBuild の条件パーサで
+       入れ子のクォートを正しく扱えないため、ファイル存在チェックを使う) -->
+  <PropertyGroup Condition="Exists('/System/Library/CoreServices/SystemVersion.plist')">
+    <_CameraHelperArch Condition="'$(RuntimeIdentifier)' == 'osx-arm64'">arm64</_CameraHelperArch>
+    <_CameraHelperArch Condition="'$(RuntimeIdentifier)' == 'osx-x64'">x64</_CameraHelperArch>
+    <_CameraHelperArch Condition="'$(_CameraHelperArch)' == '' and '$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'Arm64'">arm64</_CameraHelperArch>
+    <_CameraHelperArch Condition="'$(_CameraHelperArch)' == ''">x64</_CameraHelperArch>
+  </PropertyGroup>
+
+  <Target Name="BuildMacOSCameraHelper"
+          Condition="Exists('/System/Library/CoreServices/SystemVersion.plist')"
+          BeforeTargets="BeforeBuild"
+          Inputs="$(MSBuildProjectDirectory)/../PhotoOrganizer.CameraHelper.macOS/main.swift;$(MSBuildProjectDirectory)/../../Scripts/build_macos_camera_helper.sh"
+          Outputs="$(MSBuildProjectDirectory)/$(IntermediateOutputPath)photoorganizer-camera-helper-$(_CameraHelperArch)">
+    <!-- 中間パスは PropertyGroup 評価時点では空なのでターゲット内で組み立てる。
+         アーキテクチャ別にする (同一中間パスを arm64/x64 で使い回すと
+         Inputs/Outputs の最新性判定で異アーキテクチャのバイナリを誤用する) -->
+    <PropertyGroup>
+      <_CameraHelperBin>$(MSBuildProjectDirectory)/$(IntermediateOutputPath)photoorganizer-camera-helper-$(_CameraHelperArch)</_CameraHelperBin>
+    </PropertyGroup>
+    <Exec Command="bash &quot;$(MSBuildProjectDirectory)/../../Scripts/build_macos_camera_helper.sh&quot; $(_CameraHelperArch) &quot;$(_CameraHelperBin)&quot;"
+          WorkingDirectory="$(MSBuildProjectDirectory)" />
+    <!-- $(OutDir) にはターゲット内で直接コピーする (None/Content 項目の Link 経路では
+         プロジェクトディレクトリ直下に重複コピーが発生し NETSDK1152 になるため) -->
+    <Copy SourceFiles="$(_CameraHelperBin)"
+          DestinationFiles="$(OutDir)photoorganizer-camera-helper"
+          SkipUnchangedFiles="true" />
+    <Exec Command="chmod +x '$(OutDir)photoorganizer-camera-helper'" />
+    <ItemGroup>
+      <ResolvedFileToPublish Include="$(_CameraHelperBin)">
+        <RelativePath>photoorganizer-camera-helper</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
 </Project>

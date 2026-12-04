@@ -132,6 +132,13 @@ PLIST
   test -s "$resources/PhotoOrganizer.icns"
   test -s "$resources/LICENSE.txt"
 
+  # macOS カメラヘルパー (ImageCaptureCore) がアプリ内に Mach-O として入っていること。
+  test -x "$macos/photoorganizer-camera-helper"
+  file "$macos/photoorganizer-camera-helper" | grep -q 'Mach-O' || {
+    echo "photoorganizer-camera-helper is not a Mach-O binary" >&2
+    exit 1
+  }
+
   rm -rf "$dmg_stage"
   mkdir -p "$dmg_stage"
   ditto "$app" "$dmg_stage/Photo Organizer.app"
