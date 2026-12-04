@@ -39,7 +39,20 @@ public static class CameraHelperProtocol
         long? Size,
         string? Code,
         string? Message,
-        string? Version);
+        string? Version)
+    {
+        /// <summary>
+        /// True when the catalog response carried the "items" member as a JSON array.
+        /// False means the response is incomplete and must not be treated as an empty catalog.
+        /// </summary>
+        public bool CatalogItemsWerePresent { get; init; }
+
+        /// <summary>
+        /// True when any item entry (or the items member itself) violated the required
+        /// shape. A malformed catalog must surface as an error, never as an empty success.
+        /// </summary>
+        public bool CatalogMalformed { get; init; }
+    }
 
     /// <summary>Parses one helper stdout line. Returns null for empty or malformed input.</summary>
     public static HelperMessage? ParseLine(string line)
@@ -84,29 +97,50 @@ public static class CameraHelperProtocol
             }
 
             IReadOnlyList<CatalogItemEntry>? items = null;
+            var catalogItemsPresent = false;
+            var catalogMalformed = false;
             if (type == "catalog")
             {
                 if (requestId is null) return null;
-                items = [];
-                if (root.TryGetProperty("items", out var itemsElement) && itemsElement.ValueKind == JsonValueKind.Array)
+                if (root.TryGetProperty("items", out var itemsElement))
                 {
-                    var parsed = new List<CatalogItemEntry>();
-                    foreach (var entry in itemsElement.EnumerateArray())
+                    if (itemsElement.ValueKind != JsonValueKind.Array)
                     {
-                        if (entry.ValueKind != JsonValueKind.Object) continue;
-                        var entryItemId = TryGetString(entry, "itemId");
-                        var entryPath = TryGetString(entry, "path");
-                        if (entryItemId is null || entryPath is null) continue;
-                        parsed.Add(new CatalogItemEntry(
-                            entryItemId,
-                            entryPath,
-                            TryGetString(entry, "name") ?? string.Empty,
-                            TryGetInt64(entry, "size") ?? 0,
-                            TryGetTimestamp(entry, "created"),
-                            TryGetTimestamp(entry, "modified"),
-                            TryGetString(entry, "storageHint")));
+                        catalogMalformed = true;
                     }
-                    items = parsed;
+                    else
+                    {
+                        catalogItemsPresent = true;
+                        var parsed = new List<CatalogItemEntry>();
+                        foreach (var entry in itemsElement.EnumerateArray())
+                        {
+                            if (entry.ValueKind != JsonValueKind.Object)
+                            {
+                                catalogMalformed = true;
+                                continue;
+                            }
+                            var entryItemId = TryGetString(entry, "itemId");
+                            var entryPath = TryGetString(entry, "path");
+                            var entrySize = TryGetInt64(entry, "size");
+                            // itemId/path/size are load-bearing for import integrity (dedupe keys and
+                            // verification). Silently dropping or zero-filling them fabricates an
+                            // incomplete catalog that looks like a successful scan, so they are strict.
+                            if (string.IsNullOrEmpty(entryItemId) || string.IsNullOrEmpty(entryPath) || entrySize is null)
+                            {
+                                catalogMalformed = true;
+                                continue;
+                            }
+                            parsed.Add(new CatalogItemEntry(
+                                entryItemId,
+                                entryPath,
+                                TryGetString(entry, "name") ?? string.Empty,
+                                entrySize.Value,
+                                TryGetTimestamp(entry, "created"),
+                                TryGetTimestamp(entry, "modified"),
+                                TryGetString(entry, "storageHint")));
+                        }
+                        items = parsed;
+                    }
                 }
             }
 
@@ -123,7 +157,11 @@ public static class CameraHelperProtocol
                 size,
                 code,
                 message,
-                version);
+                version)
+            {
+                CatalogItemsWerePresent = catalogItemsPresent,
+                CatalogMalformed = catalogMalformed
+            };
         }
         catch (JsonException)
         {

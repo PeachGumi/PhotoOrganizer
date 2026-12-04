@@ -21,6 +21,14 @@ public sealed record CameraDeviceInfo(
 {
     /// <summary>Stable key used for the ledger and the staging folder (serial, then persistent id, then name).</summary>
     public string DeviceKey => CameraItemKey.DeviceKey(Serial, PersistentId, Name);
+
+    /// <summary>
+    /// True when this detection is only a side effect of the camera helper restarting and
+    /// re-announcing a camera that was already connected. Automatic import must be suppressed
+    /// for such redetections (the device list and manual import still work); a physical
+    /// removal followed by a re-arrival is never suppressed.
+    /// </summary>
+    public bool SuppressAutomaticImport { get; init; }
 }
 
 public sealed record CameraDownloadResult(string FilePath, long Size);
@@ -78,8 +86,11 @@ public sealed class NullCameraDeviceService : ICameraDeviceService
 public sealed class CameraHelperClient : ICameraDeviceService
 {
     private const string HelperFileName = "photoorganizer-camera-helper";
-    private static readonly TimeSpan MinimumRestartDelay = TimeSpan.FromSeconds(1);
-    private static readonly TimeSpan MaximumRestartDelay = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan DefaultMinimumRestartDelay = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan DefaultMaximumRestartDelay = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan DefaultStabilityWindow = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan DefaultCatalogResponseTimeout = TimeSpan.FromSeconds(60);
+    private const int DefaultMaxConsecutiveUnexpectedExits = 5;
 
     private readonly string _helperPath;
     private readonly Func<bool> _platformCheck;
@@ -88,12 +99,32 @@ public sealed class CameraHelperClient : ICameraDeviceService
     private readonly Dictionary<string, CameraDeviceInfo> _devices = new(StringComparer.Ordinal);
     private readonly bool _allowMassStorage;
 
+    private readonly TimeSpan _minimumRestartDelay;
+    private readonly TimeSpan _maximumRestartDelay;
+    private readonly TimeSpan _stabilityWindow;
+    private readonly int _maxConsecutiveUnexpectedExits;
+    private readonly TimeSpan _catalogResponseTimeout;
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly HashSet<string> _redetectedDeviceKeys = new(StringComparer.Ordinal);
+
     private Process? _process;
     private int _disposed;
     private int _started;
     private int _nextRequestId;
-    private TimeSpan _restartDelay = MinimumRestartDelay;
+    private TimeSpan _restartDelay;
     private int _restartGeneration;
+    private int _consecutiveUnexpectedExits;
+    private bool _restartCapReached;
+
+    /// <summary>
+    /// True once the helper has died unexpectedly too many times in a row and the client
+    /// has stopped restarting it. Restart loops otherwise spin the process (and re-announce
+    /// the camera) forever. A helper that survives the stability window resets the counter.
+    /// </summary>
+    public bool IsRestartCapReached
+    {
+        get { lock (_gate) return _restartCapReached; }
+    }
 
     public CameraHelperClient()
         : this(Path.Combine(AppContext.BaseDirectory, HelperFileName), static () => OperatingSystem.IsMacOS())
@@ -102,6 +133,29 @@ public sealed class CameraHelperClient : ICameraDeviceService
 
     /// <summary>Test-friendly constructor: explicit helper executable path and platform gate.</summary>
     public CameraHelperClient(string helperPath, Func<bool>? platformCheck = null)
+        : this(
+            helperPath,
+            platformCheck,
+            DefaultMinimumRestartDelay,
+            DefaultMaximumRestartDelay,
+            DefaultStabilityWindow,
+            DefaultMaxConsecutiveUnexpectedExits,
+            DefaultCatalogResponseTimeout)
+    {
+    }
+
+    /// <summary>
+    /// Timing-injectable constructor for tests. Production code uses the defaults above;
+    /// the restart-cap and catalog-timeout behavior must be exercisable in seconds, not minutes.
+    /// </summary>
+    internal CameraHelperClient(
+        string helperPath,
+        Func<bool>? platformCheck,
+        TimeSpan minimumRestartDelay,
+        TimeSpan maximumRestartDelay,
+        TimeSpan stabilityWindow,
+        int maxConsecutiveUnexpectedExits,
+        TimeSpan catalogResponseTimeout)
     {
         _helperPath = helperPath;
         _platformCheck = platformCheck ?? (static () => OperatingSystem.IsMacOS());
@@ -109,6 +163,12 @@ public sealed class CameraHelperClient : ICameraDeviceService
             Environment.GetEnvironmentVariable("PHOTOORGANIZER_CAMERA_ALLOW_MASS_STORAGE"),
             "1",
             StringComparison.Ordinal);
+        _minimumRestartDelay = minimumRestartDelay;
+        _maximumRestartDelay = maximumRestartDelay;
+        _stabilityWindow = stabilityWindow;
+        _maxConsecutiveUnexpectedExits = maxConsecutiveUnexpectedExits;
+        _catalogResponseTimeout = catalogResponseTimeout;
+        _restartDelay = minimumRestartDelay;
     }
 
     public bool IsAvailable => _platformCheck() && File.Exists(_helperPath);
@@ -135,9 +195,15 @@ public sealed class CameraHelperClient : ICameraDeviceService
             throw new IOException(FormatHelperError(response));
         }
 
-        if (response.Type != "catalog" || response.Items is null)
+        if (response.Type != "catalog"
+            || response.Items is null
+            || !response.CatalogItemsWerePresent
+            || response.CatalogMalformed)
         {
-            throw new IOException("カメラヘルパーから不正なカタログ応答を受け取りました。");
+            // An incomplete or structurally invalid catalog must never surface as a
+            // successful scan of zero items: the import planner would treat the camera
+            // as empty and skip media that is actually there.
+            throw new IOException("カメラヘルパーから不完全なカタログ応答を受け取りました。");
         }
 
         return response.Items
@@ -214,10 +280,56 @@ public sealed class CameraHelperClient : ICameraDeviceService
             _pending[requestId] = completion;
         }
 
+        // Requests race a finite deadline: a helper that never answers (stuck inside
+        // ImageCaptureCore, deadlocked scan, ...) must not block the import pipeline
+        // forever. The kill on timeout counts as an unexpected exit for the restart cap.
+        using var deadline = new Timer(
+            static state =>
+            {
+                var (source, request, timedOutProcess, owner) =
+                    ((TaskCompletionSource<CameraHelperProtocol.HelperMessage>, long, Process, CameraHelperClient))state!;
+                lock (owner._gate)
+                {
+                    if (!owner._pending.ContainsKey(request)) return; // answered in time
+                }
+                Trace.WriteLine($"Photo Organizer camera helper did not answer request {request} within the deadline; restarting it.");
+                source.TrySetException(new IOException("カメラヘルパーからの応答が期限までに返りませんでした。"));
+                try
+                {
+                    if (ReferenceEquals(owner._process, timedOutProcess) && !timedOutProcess.HasExited)
+                    {
+                        timedOutProcess.Kill(entireProcessTree: true);
+                    }
+                }
+                catch (Exception exception)
+                {
+                    Trace.WriteLine($"Photo Organizer camera helper kill after deadline failed: {exception.Message}");
+                }
+            },
+            (completion, requestId, process, this),
+            _catalogResponseTimeout,
+            Timeout.InfiniteTimeSpan);
+
         try
         {
-            await process.StandardInput.WriteLineAsync(commandLine).ConfigureAwait(false);
-            await process.StandardInput.FlushAsync().ConfigureAwait(false);
+            // stdin is a single stream shared by every request; without serialization two
+            // concurrent writes can interleave and corrupt both JSON lines. The queue drains
+            // even when one request is cancelled because responses are matched by requestId.
+            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await process.StandardInput.WriteLineAsync(commandLine).ConfigureAwait(false);
+                await process.StandardInput.FlushAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            lock (_gate) _pending.Remove(requestId);
+            throw;
         }
         catch (Exception exception)
         {
@@ -342,7 +454,9 @@ public sealed class CameraHelperClient : ICameraDeviceService
         switch (message.Type)
         {
             case "ready":
-                lock (_gate) _restartDelay = MinimumRestartDelay;
+                // Deliberately no backoff reset here: a helper stuck in a crash loop still
+                // emits "ready" on every start, so resetting the delay/counters on this line
+                // would hide the loop forever. Stability is measured by uptime at exit instead.
                 break;
 
             case "deviceAdded":
@@ -383,7 +497,14 @@ public sealed class CameraHelperClient : ICameraDeviceService
             _ => CameraTransport.Other
         };
         var info = new CameraDeviceInfo(added.DeviceId, added.Name, added.Serial, added.PersistentId, transport);
-        lock (_gate) _devices[added.DeviceId] = info;
+        lock (_gate)
+        {
+            if (_redetectedDeviceKeys.Contains(info.DeviceKey))
+            {
+                info = info with { SuppressAutomaticImport = true };
+            }
+            _devices[added.DeviceId] = info;
+        }
         RaiseSafe(DeviceConnected, info, "deviceConnected");
     }
 
@@ -393,7 +514,16 @@ public sealed class CameraHelperClient : ICameraDeviceService
     private void HandleDeviceRemoved(string deviceId)
     {
         bool known;
-        lock (_gate) known = _devices.Remove(deviceId);
+        lock (_gate)
+        {
+            if (_devices.TryGetValue(deviceId, out var removed))
+            {
+                // A physically observed removal means the next arrival of this camera is
+                // genuine user intent again, not a restart artifact.
+                _redetectedDeviceKeys.Remove(removed.DeviceKey);
+            }
+            known = _devices.Remove(deviceId);
+        }
         if (known) RaiseSafe(DeviceDisconnected, deviceId, "deviceDisconnected");
     }
 
@@ -410,6 +540,39 @@ public sealed class CameraHelperClient : ICameraDeviceService
                 completion.TrySetException(new IOException("カメラヘルパーが予期せず終了しました。"));
             }
             _pending.Clear();
+
+            // Count consecutive short-lived exits. A helper that survived the stability
+            // window was a healthy session that happened to end, so the counter resets;
+            // a helper that keeps dying quickly is a loop and is capped regardless of
+            // whether it emitted "ready" (it always does, right before crashing).
+            try
+            {
+                if (process.StartTime + _stabilityWindow > DateTime.Now)
+                {
+                    _consecutiveUnexpectedExits++;
+                }
+                else
+                {
+                    _consecutiveUnexpectedExits = 0;
+                }
+            }
+            catch
+            {
+                _consecutiveUnexpectedExits++;
+            }
+            if (_consecutiveUnexpectedExits >= _maxConsecutiveUnexpectedExits && !_restartCapReached)
+            {
+                _restartCapReached = true;
+                Trace.WriteLine(
+                    $"Photo Organizer camera helper exited unexpectedly {_consecutiveUnexpectedExits} times in a row; automatic restart is disabled until the app restarts.");
+            }
+
+            // Remember which cameras were connected so their re-announcement after the
+            // restart can be marked as a redetection rather than a genuine arrival.
+            foreach (var device in _devices.Values)
+            {
+                _redetectedDeviceKeys.Add(device.DeviceKey);
+            }
             disconnected = [.. _devices.Keys];
             _devices.Clear();
         }
@@ -424,6 +587,13 @@ public sealed class CameraHelperClient : ICameraDeviceService
         }
 
         if (Volatile.Read(ref _disposed) != 0) return;
+        bool capped;
+        lock (_gate) capped = _restartCapReached;
+        if (capped)
+        {
+            Trace.WriteLine($"Photo Organizer camera helper exited (code {SafeExitCode(process)}); not restarting because the consecutive-exit cap was reached.");
+            return;
+        }
         Trace.WriteLine($"Photo Organizer camera helper exited (code {SafeExitCode(process)}); scheduling restart.");
         ScheduleRestart();
     }
@@ -440,9 +610,9 @@ public sealed class CameraHelperClient : ICameraDeviceService
         int generation;
         lock (_gate)
         {
-            if (Volatile.Read(ref _disposed) != 0) return;
+            if (Volatile.Read(ref _disposed) != 0 || _restartCapReached) return;
             delay = _restartDelay;
-            _restartDelay = TimeSpan.FromTicks(Math.Min(_restartDelay.Ticks * 2, MaximumRestartDelay.Ticks));
+            _restartDelay = TimeSpan.FromTicks(Math.Min(_restartDelay.Ticks * 2, _maximumRestartDelay.Ticks));
             generation = ++_restartGeneration;
         }
 

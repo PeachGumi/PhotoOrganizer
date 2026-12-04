@@ -115,6 +115,77 @@ public sealed class CameraHelperProtocolTests
         Assert.IsNull(CameraHelperProtocol.ParseLine(line));
     }
 
+
+    [TestMethod]
+    public void ParseLine_CatalogWithoutItems_IsPresentFlagFalseAndNotMalformed()
+    {
+        // A catalog response that omits "items" entirely is incomplete: the client must
+        // be able to distinguish it from an honest empty catalog ("items": []).
+        var message = CameraHelperProtocol.ParseLine(
+            "{\"type\":\"catalog\",\"requestId\":1,\"deviceId\":\"dev-1\"}");
+        Assert.IsNotNull(message);
+        Assert.IsNull(message.Items);
+        Assert.IsFalse(message.CatalogItemsWerePresent);
+        Assert.IsFalse(message.CatalogMalformed);
+    }
+
+    [TestMethod]
+    public void ParseLine_CatalogEmptyItems_IsPresentFlagTrueAndNotMalformed()
+    {
+        // An empty item list is a valid catalog (no new media), not an error.
+        var message = CameraHelperProtocol.ParseLine(
+            "{\"type\":\"catalog\",\"requestId\":1,\"deviceId\":\"dev-1\",\"items\":[]}");
+        Assert.IsNotNull(message?.Items);
+        Assert.AreEqual(0, message.Items.Count);
+        Assert.IsTrue(message.CatalogItemsWerePresent);
+        Assert.IsFalse(message.CatalogMalformed);
+    }
+
+    [TestMethod]
+    public void ParseLine_CatalogItemsNotArray_IsMalformed()
+    {
+        var message = CameraHelperProtocol.ParseLine(
+            "{\"type\":\"catalog\",\"requestId\":1,\"deviceId\":\"dev-1\",\"items\":{\"itemId\":\"it-1\"}}");
+        Assert.IsNotNull(message);
+        Assert.IsTrue(message.CatalogMalformed, "A non-array items value must be flagged malformed, not silently emptied.");
+    }
+
+    [TestMethod]
+    public void ParseLine_CatalogItemMissingItemId_IsMalformed()
+    {
+        var message = CameraHelperProtocol.ParseLine(
+            "{\"type\":\"catalog\",\"requestId\":1,\"items\":[{\"path\":\"DCIM/100/A.JPG\",\"name\":\"A.JPG\",\"size\":3}]}");
+        Assert.IsNotNull(message);
+        Assert.IsTrue(message.CatalogMalformed, "An entry without itemId was silently dropped before; it must fail the whole catalog.");
+    }
+
+    [TestMethod]
+    public void ParseLine_CatalogItemMissingSize_IsMalformed()
+    {
+        var message = CameraHelperProtocol.ParseLine(
+            "{\"type\":\"catalog\",\"requestId\":1,\"items\":[{\"itemId\":\"it-1\",\"path\":\"DCIM/100/A.JPG\",\"name\":\"A.JPG\"}]}");
+        Assert.IsNotNull(message);
+        Assert.IsTrue(message.CatalogMalformed, "An entry without a numeric size was silently coerced to 0 before.");
+    }
+
+    [TestMethod]
+    public void ParseLine_CatalogItemMissingPath_IsMalformed()
+    {
+        var message = CameraHelperProtocol.ParseLine(
+            "{\"type\":\"catalog\",\"requestId\":1,\"items\":[{\"itemId\":\"it-1\",\"name\":\"A.JPG\",\"size\":3}]}");
+        Assert.IsNotNull(message);
+        Assert.IsTrue(message.CatalogMalformed);
+    }
+
+    [TestMethod]
+    public void ParseLine_CatalogNonObjectEntry_IsMalformed()
+    {
+        var message = CameraHelperProtocol.ParseLine(
+            "{\"type\":\"catalog\",\"requestId\":1,\"items\":[\"not-an-object\"]}");
+        Assert.IsNotNull(message);
+        Assert.IsTrue(message.CatalogMalformed);
+    }
+
     [TestMethod]
     public void ParseLine_DeviceAddedWithoutDeviceId_ReturnsNull() =>
         Assert.IsNull(CameraHelperProtocol.ParseLine(
