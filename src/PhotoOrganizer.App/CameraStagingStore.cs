@@ -5,9 +5,10 @@ using PhotoOrganizer.Core;
 namespace PhotoOrganizer.App;
 
 /// <summary>
-/// Owns the local camera staging tree (CameraStaging/&lt;deviceKey&gt;/...). Files are first
+/// Owns the local camera staging tree (CameraStaging/&lt;deviceKey&gt;/batch-&lt;guid&gt;/...). Files are first
 /// downloaded to a .camera-partial-* name and then moved to their final relative path without
-/// overwriting. Verified files are deleted individually; directories are never removed.
+/// overwriting or colliding with anything pre-existing. Verified files are deleted individually;
+/// directories are never removed, and leftover batch roots are abandoned rather than cleaned.
 /// </summary>
 public sealed class CameraStagingStore
 {
@@ -44,26 +45,18 @@ public sealed class CameraStagingStore
     public string GetDeviceRoot(string deviceKey) =>
         Path.Combine(_root, GetDeviceDirectoryName(deviceKey));
 
-    /// <summary>Creates the device staging root and removes stale in-flight partial files.</summary>
-    public void PrepareDeviceRoot(string deviceRoot)
+    /// <summary>
+    /// Creates a brand-new staging directory for one import batch. Every batch gets its own
+    /// root so residue from interrupted runs is never scanned, reused, or deleted by a later
+    /// run: without an original hash nothing in an old directory can be proven to be camera
+    /// content, so it is simply abandoned in place.
+    /// </summary>
+    public string CreateBatchRoot(string deviceRoot)
     {
         if (!IsOwnedDirectory(deviceRoot)) throw new InvalidOperationException("Not a camera staging path.");
-        Directory.CreateDirectory(deviceRoot);
-        CleanupPartials(deviceRoot);
-    }
-
-    /// <summary>Deletes .camera-partial-* files directly inside the device staging tree.</summary>
-    public int CleanupPartials(string deviceRoot)
-    {
-        if (!IsOwnedDirectory(deviceRoot) || !Directory.Exists(deviceRoot)) return 0;
-
-        var removed = 0;
-        foreach (var file in Directory.EnumerateFiles(deviceRoot, PartialPrefix + "*", SearchOption.AllDirectories))
-        {
-            if (!TryDeleteOwnedRegularFile(file)) continue;
-            removed++;
-        }
-        return removed;
+        var batchRoot = Path.Combine(deviceRoot, "batch-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(batchRoot);
+        return batchRoot;
     }
 
     /// <summary>Allocates a unique partial path inside the device staging root.</summary>
@@ -75,10 +68,10 @@ public sealed class CameraStagingStore
     }
 
     /// <summary>
-    /// Moves a completed partial file to its final staging path without overwriting.
-    /// A stale final file whose length differs from the verified size is replaced by
-    /// deleting it first; a matching file is left untouched and reused.
-    /// Returns false when the final path could not be claimed.
+    /// Moves a completed partial file to its final staging path. Returns false without
+    /// touching anything when the final path is already occupied, whatever its size:
+    /// name+size cannot prove content identity, so collisions are never reused, deleted,
+    /// or overwritten.
     /// </summary>
     public bool TryFinalizePartial(string partialPath, string stagingPath, long verifiedSize)
     {
@@ -97,23 +90,10 @@ public sealed class CameraStagingStore
 
         if (File.Exists(stagingPath))
         {
-            try
-            {
-                if (new FileInfo(stagingPath).Length == verifiedSize)
-                {
-                    TryDeleteOwnedRegularFile(partialPath);
-                    return true;
-                }
-
-                // Same-path leftover with different content. The staging tree is
-                // app-owned scratch space, so the stale file may be discarded before
-                // the no-overwrite move. Never touch anything outside the tree.
-                if (!TryDeleteOwnedRegularFile(stagingPath)) return false;
-            }
-            catch
-            {
-                return false;
-            }
+            // The final name is already occupied. A size match proves nothing without an
+            // original hash, so the existing file must not be passed off as the fresh
+            // download, deleted, or overwritten: the transfer fails and the batch aborts.
+            return false;
         }
 
         try

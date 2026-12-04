@@ -318,8 +318,6 @@ public sealed class CameraWorkflowTests
             FakeCameraDeviceService.FakeContent(CameraEnvironment.Item("it-1", "IMG_0001.JPG", 64)),
             File.ReadAllBytes(imported[0]));
 
-        // Ledger recorded the batch and staging is empty of regular files.
-        Assert.IsTrue(environment.LedgerStore.Load().Count >= 2, "Ledger keys must be recorded after verification.");
         Assert.AreEqual(0, Directory.EnumerateFiles(environment.StagingRootPath, "*", SearchOption.AllDirectories).Count(),
             "Verified staging files must be deleted.");
 
@@ -327,8 +325,11 @@ public sealed class CameraWorkflowTests
     });
 
     [TestMethod]
-    public async Task CameraImport_ReconnectAfterSuccess_TransfersNothingAgain() => await RunCoreDependentTest(async environment =>
+    public async Task CameraImport_ReconnectAfterSuccess_RetransfersButNeverDuplicatesInDestination() => await RunCoreDependentTest(async environment =>
     {
+        // No original hash is available over USB/MTP, so a reconnect cannot prove an item
+        // was already imported: it is transferred again (documented safety tradeoff), and
+        // the library's SHA-256 dedup alone must prevent destination duplicates.
         using var viewModel = environment.CreateViewModel();
         environment.Service.SetCatalog([CameraEnvironment.Item("it-1", "IMG_0001.JPG", 64)]);
 
@@ -340,12 +341,15 @@ public sealed class CameraWorkflowTests
         await Task.Delay(200);
         var downloadsBefore = environment.Service.DownloadCalls;
         viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
-        await WaitForAsync(() => !viewModel.IsBusy, 10000);
-        await Task.Delay(500);
+        Assert.IsTrue(await WaitForAsync(() => environment.Service.DownloadCalls > downloadsBefore && !viewModel.IsBusy, 20000),
+            "Reconnect must transfer again: ledger-based permanent skipping no longer exists.");
+        await WaitForAsync(() => !viewModel.IsBusy);
 
-        Assert.AreEqual(downloadsBefore, environment.Service.DownloadCalls,
-            "Ledgered items must not be transferred again after reconnect.");
-        StringAssert.Contains(viewModel.CameraDetailText, "新しい写真・動画はありません");
+        var copies = Directory.EnumerateFiles(environment.DestinationPath, "IMG_0001*.JPG", SearchOption.AllDirectories).ToArray();
+        Assert.AreEqual(1, copies.Length,
+            "Retransfer of identical content must not create duplicates or overwrite; SHA-256 dedup decides.");
+        Assert.IsFalse(viewModel.CameraDetailText.Contains("取り込み済み"),
+            "The 'all already imported' claim must never be shown.");
     });
 
     [TestMethod]
@@ -373,13 +377,18 @@ public sealed class CameraWorkflowTests
         Assert.IsTrue(await WaitForAsync(() => downloadsStarted >= 1, 10000));
         await WaitForAsync(() => !viewModel.IsBusy, 10000);
 
-        Assert.AreEqual(0, environment.LedgerStore.Load().Count, "No ledger entries may be recorded for an unverified batch.");
+        Assert.AreEqual(0, Directory.EnumerateFiles(environment.DestinationPath, "*", SearchOption.AllDirectories).Count(),
+            "Nothing may reach the library after a mid-transfer disconnect.");
         StringAssert.Contains(viewModel.LogText, "キャンセル");
     });
 
     [TestMethod]
-    public async Task CameraImport_InterruptedThenReconnected_TransfersOnlyTheRemainder() => await RunCoreDependentTest(async environment =>
+    public async Task CameraImport_InterruptedThenReconnected_RetransfersWithoutDestinationDuplicates() => await RunCoreDependentTest(async environment =>
     {
+        // Old behavior reused same-size staged leftovers; that shortcut is gone because a
+        // size match cannot prove content identity. After interruption everything is
+        // transferred again into a fresh staging root, and recovery correctness rests on:
+        // no destination duplicates, no overwrites, interrupted residue never scanned.
         using var viewModel = environment.CreateViewModel();
         var items = new[]
         {
@@ -401,20 +410,27 @@ public sealed class CameraWorkflowTests
         viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
         Assert.IsTrue(await WaitForAsync(() => environment.Service.DownloadedItemIds.Contains("it-2") && !viewModel.IsBusy, 15000));
         await WaitForAsync(() => !viewModel.IsBusy);
-        Assert.AreEqual(0, environment.LedgerStore.Load().Count);
+        Assert.AreEqual(0, Directory.EnumerateFiles(environment.DestinationPath, "*", SearchOption.AllDirectories).Count(),
+            "The interrupted batch must not reach the library.");
+        var residueCount = Directory.EnumerateFiles(environment.StagingRootPath, "*", SearchOption.AllDirectories).Count();
+        Assert.IsTrue(residueCount >= 1, "Interrupted transfer residue stays on disk (never deleted wholesale).");
 
-        // Second run: it-1 is already staged, so only it-2 downloads again.
+        // Second run: BOTH items download again; it-1 must not be "reused" from residue.
         firstRun = false;
         viewModel.InvokeHandleCameraDisconnected("dev-1");
         await Task.Delay(150);
         environment.Service.DownloadedItemIds.Clear();
         viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
-        Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadedItemIds.Count >= 1, 20000));
+        Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadedItemIds.Count >= 2, 20000),
+            "Both items must be transferred again; staging leftovers are never reused." + viewModel.LogText);
         await WaitForAsync(() => !viewModel.IsBusy);
 
-        Assert.IsFalse(environment.Service.DownloadedItemIds.Contains("it-1"),
-            "Already-staged items must not be transferred again.");
-        Assert.IsTrue(environment.LedgerStore.Load().Count >= 2, "Both keys must be ledgered after the completed batch.");
+        CollectionAssert.AreEquivalent(new[] { "it-1", "it-2" }, environment.Service.DownloadedItemIds.ToArray(), viewModel.LogText);
+        foreach (var name in new[] { "IMG_0001.JPG", "IMG_0002.JPG" })
+        {
+            var matches = Directory.EnumerateFiles(environment.DestinationPath, name, SearchOption.AllDirectories).ToArray();
+            Assert.AreEqual(1, matches.Length, $"{name} must exist exactly once in the library: no duplicates, no overwrite.");
+        }
     });
 
     [TestMethod]
@@ -429,7 +445,6 @@ public sealed class CameraWorkflowTests
         await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadCalls >= 1, 15000);
         await WaitForAsync(() => !viewModel.IsBusy);
 
-        Assert.AreEqual(0, environment.LedgerStore.Load().Count, "Size mismatch must not be ledgered.");
         Assert.AreEqual(0, Directory.EnumerateFiles(environment.DestinationPath, "*", SearchOption.AllDirectories).Count(),
             "Nothing may reach the library after a size mismatch.");
     });
@@ -475,7 +490,7 @@ public sealed class CameraWorkflowTests
     });
 
     [TestMethod]
-    public async Task CameraImport_LeftoverStagedFilesFromLaterBatches_AreLedgeredNotRetransferred() => await RunCoreDependentTest(async environment =>
+    public async Task CameraImport_InterruptedResidue_IsNeverScannedReusedOrDeleted() => await RunCoreDependentTest(async environment =>
     {
         using var viewModel = environment.CreateViewModel();
         environment.Service.SetCatalog([
@@ -484,31 +499,79 @@ public sealed class CameraWorkflowTests
             CameraEnvironment.Item("it-3", "IMG_0003.JPG", 64)
         ]);
 
-        // Run 1: one batch; it-1 and it-2 reach staging, it-3 fails.
+        // Run 1: it-3 fails, so it-1/it-2 remain as residue in their batch root.
         var failThird = true;
         environment.Service.OnDownloadAsync = (item, ct) =>
             failThird && item.ItemId == "it-3" ? throw new IOException("simulated transfer failure") : Task.CompletedTask;
         viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
         Assert.IsTrue(await WaitForAsync(() => environment.Service.DownloadedItemIds.Contains("it-3") && !viewModel.IsBusy, 15000));
-        Assert.AreEqual(0, environment.LedgerStore.Load().Count);
 
-        // Run 2: one item per batch. Batch 1 verifies the leftover it-2 too.
+        var residueFiles = Directory.EnumerateFiles(environment.StagingRootPath, "*", SearchOption.AllDirectories).ToArray();
+        Assert.IsTrue(residueFiles.Length >= 2, "it-1/it-2 residue must exist after the interrupted run.");
+
+        // Run 2: everything is transferred again (no reuse); residue must remain untouched.
         failThird = false;
-        viewModel.CameraMaxBatchBytes = 100;
         viewModel.InvokeHandleCameraDisconnected("dev-1");
         await Task.Delay(150);
         environment.Service.DownloadedItemIds.Clear();
         viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
-        Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadedItemIds.Count >= 1, 20000));
+        Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadedItemIds.Count >= 3, 20000),
+            "All three items must be transferred again; residue is never reused." + viewModel.LogText);
         await WaitForAsync(() => !viewModel.IsBusy);
 
-        CollectionAssert.AreEqual(new[] { "it-3" }, environment.Service.DownloadedItemIds.ToArray(), viewModel.LogText);
-        Assert.AreEqual(3, environment.LedgerStore.Load().Count, viewModel.LogText);
-        Assert.AreEqual(0, Directory.EnumerateFiles(environment.StagingRootPath, "*", SearchOption.AllDirectories).Count());
+        CollectionAssert.AreEquivalent(new[] { "it-1", "it-2", "it-3" }, environment.Service.DownloadedItemIds.ToArray(), viewModel.LogText);
+        foreach (var residue in residueFiles)
+        {
+            Assert.IsTrue(File.Exists(residue), $"Interrupted residue must never be scanned or deleted: {residue}");
+        }
         foreach (var name in new[] { "IMG_0001.JPG", "IMG_0002.JPG", "IMG_0003.JPG" })
         {
-            Assert.AreEqual(1, Directory.EnumerateFiles(environment.DestinationPath, name, SearchOption.AllDirectories).Count(), name);
+            Assert.AreEqual(1, Directory.EnumerateFiles(environment.DestinationPath, name, SearchOption.AllDirectories).Count(),
+                $"{name}: exactly one copy in the library.");
         }
+    });
+
+    [TestMethod]
+    public async Task CameraImport_AllUnsupported_ReportsNoSupportedMediaExplicitly() => await RunCoreDependentTest(async environment =>
+    {
+        using var viewModel = environment.CreateViewModel();
+        environment.Service.SetCatalog([
+            CameraEnvironment.Item("it-x", "notes.txt", 12),
+            CameraEnvironment.Item("it-y", "clip.xmp", 12)
+        ]);
+
+        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.CatalogCalls >= 1, 15000));
+        await WaitForAsync(() => !viewModel.IsBusy);
+
+        Assert.AreEqual(0, environment.Service.DownloadCalls, "Unsupported items are never transferred.");
+        StringAssert.Contains(viewModel.CameraDetailText, "対応する写真・動画はありません");
+        StringAssert.Contains(viewModel.CameraDetailText, "対象外 2 件");
+        Assert.IsFalse(viewModel.CameraDetailText.Contains("取り込み済み"),
+            "The 'all already imported' claim must never be shown.");
+    });
+
+    [TestMethod]
+    public async Task CameraImport_ZeroSizeAndUnsupported_AreCountedSeparately() => await RunCoreDependentTest(async environment =>
+    {
+        using var viewModel = environment.CreateViewModel();
+        environment.Service.SetCatalog([
+            CameraEnvironment.Item("it-1", "IMG_0001.JPG", 64),
+            CameraEnvironment.Item("it-z", "zero.JPG", 0),
+            CameraEnvironment.Item("it-x", "notes.txt", 12)
+        ]);
+
+        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadCalls >= 1, 20000));
+        await WaitForAsync(() => !viewModel.IsBusy);
+
+        Assert.IsFalse(environment.Service.DownloadedItemIds.Contains("it-z"), "Unusable items are never transferred.");
+        Assert.IsFalse(environment.Service.DownloadedItemIds.Contains("it-x"));
+        StringAssert.Contains(viewModel.LogText, "対象外の形式をスキップ: 1 件");
+        StringAssert.Contains(viewModel.LogText, "不正または処理できない項目をスキップ: 1 件");
+        StringAssert.Contains(viewModel.CameraDetailText, "対象外 1 件");
+        StringAssert.Contains(viewModel.CameraDetailText, "不正 1 件");
+        Assert.IsFalse(viewModel.CameraDetailText.Contains("取り込み済み"));
     });
 
     private static async Task RunCoreDependentTest(Func<CameraEnvironment, Task> body)

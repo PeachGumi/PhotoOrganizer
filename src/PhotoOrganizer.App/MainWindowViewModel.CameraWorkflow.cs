@@ -144,7 +144,7 @@ public sealed partial class MainWindowViewModel
 
         if (string.Equals(_activeCameraImportDeviceId, deviceId, StringComparison.Ordinal))
         {
-            AppendLog("取り込み中のカメラが切断されました。転送済みのファイルは次回再利用します。");
+            AppendLog("取り込み中のカメラが切断されました。次回は最初から転送し直します（保存先の重複排除で二重登録は防がれます）。");
             try
             {
                 _importCancellation?.Cancel();
@@ -347,32 +347,36 @@ public sealed partial class MainWindowViewModel
 
             var deviceKey = device.DeviceKey;
             var stagingStore = ResolveCameraStagingStore();
-            var ledgerStore = ResolveCameraLedgerStore();
             var deviceRoot = stagingStore.GetDeviceRoot(deviceKey);
 
-            await Task.Run(() => stagingStore.PrepareDeviceRoot(deviceRoot), importCancellation.Token).ConfigureAwait(true);
-
-            var ledgerKeys = ledgerStore.Load().ToHashSet(StringComparer.Ordinal);
-            var ledger = new CameraImportLedger(ledgerKeys);
+            // No original hash is available over USB/MTP, so neither a persistent import
+            // ledger nor same-name/same-size staging residue can prove an item was already
+            // imported. Both mechanisms are gone: everything supported is transferred every
+            // time, and the library's SHA-256 deduplication is the only dedup layer. The
+            // tradeoff (re-reading the camera on reconnect) is accepted deliberately.
             var planner = new CameraImportPlanner(_classifier, CameraMaxBatchBytes);
             var plan = await Task.Run(
-                () => planner.Plan(deviceRoot, deviceKey, catalog, ledger),
+                () => planner.Plan(deviceRoot, catalog),
                 importCancellation.Token).ConfigureAwait(true);
             foreach (var warning in plan.Warnings.Take(5)) AppendLog($"警告: {warning}");
             if (plan.SkippedUnsupported > 0)
             {
                 AppendLog($"対象外の形式をスキップ: {plan.SkippedUnsupported} 件");
             }
+            if (plan.SkippedUnusable > 0)
+            {
+                AppendLog($"不正または処理できない項目をスキップ: {plan.SkippedUnusable} 件");
+            }
 
             var totalPlanned = plan.Batches.Sum(batch => batch.Items.Count);
             if (totalPlanned == 0)
             {
-                var nothingNew = plan.SkippedAlreadyImported > 0
-                    ? "新しい写真・動画はありません (すべて取り込み済み)"
-                    : "新しい写真・動画はありません";
-                CameraDetailText = nothingNew;
+                var empty = catalog.Count == 0
+                    ? "対応する写真・動画はありません"
+                    : $"対応する写真・動画はありません (対象外 {plan.SkippedUnsupported} 件 / 不正 {plan.SkippedUnusable} 件)";
+                CameraDetailText = empty;
                 SetProgressState("待機中");
-                AppendLog($"カメラ取り込み: {nothingNew}");
+                AppendLog($"カメラ取り込み: {empty}");
                 return;
             }
 
@@ -381,28 +385,65 @@ public sealed partial class MainWindowViewModel
             var failedTotal = 0;
             var lastBasePath = string.Empty;
             var transferredCount = 0;
-            var transferTotalOverall = Math.Max(1, plan.Batches
-                .Sum(batch => batch.Items.Count(item => !item.AlreadyStaged)));
+            var transferTotalOverall = Math.Max(1, totalPlanned);
 
             foreach (var batch in plan.Batches)
             {
                 if (_disposed) return;
                 importCancellation.Token.ThrowIfCancellationRequested();
 
-                // A previous batch's staging scan also verifies files left over from an
-                // earlier interrupted run, so later batches may already be fully ledgered.
-                if (batch.Items.All(item => ledgerKeys.Contains(item.Key))) continue;
+                // Every batch gets a fresh, dedicated staging root: residue from interrupted
+                // runs of any batch or execution is never scanned, reused, or deleted.
+                string batchRoot;
+                try
+                {
+                    batchRoot = stagingStore.CreateBatchRoot(deviceRoot);
+                }
+                catch (Exception exception)
+                {
+                    failed = true;
+                    failureMessage = "ステージング領域を確保できませんでした。";
+                    AppendLog($"ステージング確保失敗: {exception.Message}");
+                    return;
+                }
+
+                // Re-plan this batch's items against the fresh root. The grouping is identical
+                // to the outer plan (same deterministic order, same byte limit), so exactly one
+                // batch comes back; anything else means the planner changed underneath us.
+                CameraImportPlan batchPlan;
+                try
+                {
+                    batchPlan = await Task.Run(
+                        () => planner.Plan(batchRoot, batch.Items.Select(item => item.Item).ToArray()),
+                        importCancellation.Token).ConfigureAwait(true);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception exception)
+                {
+                    failed = true;
+                    failureMessage = "転送計画の作成に失敗しました。";
+                    AppendLog($"バッチ計画失敗: {exception.Message}");
+                    return;
+                }
+
+                if (batchPlan.Batches.Count != 1 || batchPlan.Batches[0].Items.Count != batch.Items.Count)
+                {
+                    failed = true;
+                    failureMessage = "転送計画の一貫性を確認できませんでした。安全のため中断しました。";
+                    AppendLog("カメラ取り込み中止: バッチ再計画が元の計画と一致しません。");
+                    return;
+                }
+
+                var batchItems = batchPlan.Batches[0].Items;
                 if (!IsCameraStillConnected(device.DeviceId))
                 {
                     failed = true;
-                    failureMessage = "カメラが切断されました。転送済みのファイルは次回再利用します。";
+                    failureMessage = "カメラが切断されました。接続し直すと最初から転送し直します。";
                     AppendLog("カメラ取り込み中止: カメラが切断されました。");
                     return;
                 }
 
-                var remainingBytes = batch.Items
-                    .Where(item => !item.AlreadyStaged)
-                    .Sum(item => item.Item.Size);
+                var remainingBytes = batchItems.Sum(item => item.Item.Size);
                 if (!await HasStagingSpaceAsync(deviceRoot, remainingBytes).ConfigureAwait(true))
                 {
                     failed = true;
@@ -412,20 +453,17 @@ public sealed partial class MainWindowViewModel
                 }
 
                 var batchFailed = false;
-                foreach (var plannedItem in batch.Items)
+                foreach (var plannedItem in batchItems)
                 {
                     if (_disposed) return;
                     importCancellation.Token.ThrowIfCancellationRequested();
                     if (!IsCameraStillConnected(device.DeviceId))
                     {
                         failed = true;
-                        failureMessage = "カメラが切断されました。転送済みのファイルは次回再利用します。";
+                        failureMessage = "カメラが切断されました。接続し直すと最初から転送し直します。";
                         AppendLog("カメラ取り込み中止: 転送中にカメラが切断されました。");
                         return;
                     }
-
-                    if (ledgerKeys.Contains(plannedItem.Key)) continue;
-                    if (IsVerifiedStagedFilePresent(plannedItem)) continue;
 
                     transferredCount++;
                     SetProgressState(
@@ -434,7 +472,7 @@ public sealed partial class MainWindowViewModel
                         transferTotalOverall);
 
                     var item = plannedItem.Item;
-                    var partialPath = stagingStore.CreatePartialPath(deviceRoot);
+                    var partialPath = stagingStore.CreatePartialPath(batchRoot);
                     var timeout = GetCameraTransferTimeout(item.Size);
                     using var transferTimeout = CancellationTokenSource.CreateLinkedTokenSource(importCancellation.Token);
                     transferTimeout.CancelAfter(timeout);
@@ -445,7 +483,7 @@ public sealed partial class MainWindowViewModel
                         download = await _cameraDeviceService.DownloadAsync(
                             device.DeviceId,
                             item.ItemId,
-                            deviceRoot,
+                            batchRoot,
                             Path.GetFileName(partialPath),
                             transferTimeout.Token).ConfigureAwait(true);
                     }
@@ -514,9 +552,7 @@ public sealed partial class MainWindowViewModel
 
                 if (batchFailed) return;
 
-                var batchReady = batch.Items
-                    .Where(item => !ledgerKeys.Contains(item.Key))
-                    .All(IsVerifiedStagedFilePresent);
+                var batchReady = batchItems.All(IsVerifiedStagedFilePresent);
                 if (!batchReady)
                 {
                     failed = true;
@@ -529,7 +565,7 @@ public sealed partial class MainWindowViewModel
                 try
                 {
                     scan = await Task.Run(
-                        () => _coordinator.ScanStagedCameraFolder(deviceRoot, importCancellation.Token),
+                        () => _coordinator.ScanStagedCameraFolder(batchRoot, importCancellation.Token),
                         importCancellation.Token).ConfigureAwait(true);
                 }
                 catch (OperationCanceledException) { throw; }
@@ -544,7 +580,7 @@ public sealed partial class MainWindowViewModel
                 if (!scan.IsReady || scan.Session is null)
                 {
                     failed = true;
-                    failureMessage = "ステージングを安全に確認できませんでした。転送済みファイルは次回再利用します。";
+                    failureMessage = "ステージングを安全に確認できませんでした。やり直すと最初から転送し直します。";
                     AppendLog($"ステージングスキャン失敗: {scan.Message}");
                     return;
                 }
@@ -577,7 +613,7 @@ public sealed partial class MainWindowViewModel
                 catch (Exception exception)
                 {
                     failed = true;
-                    failureMessage = "保存先へのコピー中にエラーが発生しました。転送済みファイルは次回再利用します。";
+                    failureMessage = "保存先へのコピー中にエラーが発生しました。やり直すと最初から転送し直します。";
                     AppendLog($"カメラ取り込み失敗: {exception.Message}");
                     return;
                 }
@@ -592,29 +628,9 @@ public sealed partial class MainWindowViewModel
                 if (!result.IsSafeToReuse)
                 {
                     failed = true;
-                    failureMessage = "保存先へのコピーまたは最終検証を完了できませんでした。転送済みファイルは次回再利用します。";
+                    failureMessage = "保存先へのコピーまたは最終検証を完了できませんでした。やり直すと最初から転送し直します。保存先の重複は発生しません。";
                     AppendLog($"カメラ取り込み失敗: {result.Message}");
                     return;
-                }
-
-                // Every staged file verified in this run is proven imported, including
-                // leftovers that belong to later batches of the plan.
-                var plannedByPath = plan.Batches.SelectMany(planned => planned.Items)
-                    .GroupBy(item => PathSafety.Normalize(item.StagingPath), _storageSessions.PathComparison == StringComparison.OrdinalIgnoreCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
-                    .ToDictionary(group => group.Key, group => group.First(), _storageSessions.PathComparison == StringComparison.OrdinalIgnoreCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-                var ledgerChanged = false;
-                foreach (var file in session.Files)
-                {
-                    if (!plannedByPath.TryGetValue(PathSafety.Normalize(file), out var plannedItem)) continue;
-                    if (ledgerKeys.Add(plannedItem.Key))
-                    {
-                        ledgerChanged = true;
-                    }
-                }
-
-                if (ledgerChanged && !ledgerStore.Save(ledgerKeys, out var ledgerError))
-                {
-                    AppendLog($"警告: 取り込み済み台帳を保存できませんでした ({ledgerError})。保存先の照合で重複は防がれますが、次回転送が増える場合があります。");
                 }
 
                 foreach (var file in session.Files)
@@ -627,7 +643,7 @@ public sealed partial class MainWindowViewModel
             }
 
             if (_disposed) return;
-            var summary = $"コピー {copiedTotal} / 既存一致 {existingTotal} / 失敗 {failedTotal}";
+            var summary = $"コピー {copiedTotal} / 既存一致 {existingTotal} / 失敗 {failedTotal} / 対象外 {plan.SkippedUnsupported} 件 / 不正 {plan.SkippedUnusable} 件";
             CameraDetailText = $"前回の取り込み: {summary}、保存先 {lastBasePath}";
             SetProgressState("カメラ取り込み完了");
             AppendLog($"カメラ取り込み完了: {summary}、保存先 {lastBasePath}");
@@ -636,10 +652,10 @@ public sealed partial class MainWindowViewModel
         {
             if (_disposed) return;
             failed = true;
-            failureMessage = "カメラ取り込みをキャンセルしました。転送済みファイルは次回再利用します。";
+            failureMessage = "カメラ取り込みをキャンセルしました。やり直すと最初から転送し直します。";
             CameraDetailText = string.Empty;
             SetProgressState("カメラ取り込みキャンセル");
-            AppendLog("カメラ取り込みをキャンセルしました。転送済みファイルはステージングに残っています。");
+            AppendLog("カメラ取り込みをキャンセルしました。中断したバッチのファイルは再利用されず、次回は最初から転送し直します。");
         }
         catch (Exception exception)
         {
@@ -650,7 +666,7 @@ public sealed partial class MainWindowViewModel
             }
 
             failed = true;
-            failureMessage = "カメラ取り込み中に予期しないエラーが発生しました。転送済みファイルは次回再利用します。";
+            failureMessage = "カメラ取り込み中に予期しないエラーが発生しました。やり直すと最初から転送し直します。";
             CameraDetailText = string.Empty;
             SetProgressState("カメラ取り込み失敗");
             AppendLog($"カメラ取り込み失敗（予期しないエラー）: {exception.Message}");
@@ -729,9 +745,6 @@ public sealed partial class MainWindowViewModel
         if (timeout > CameraTransferMaximumTimeout) return CameraTransferMaximumTimeout;
         return timeout;
     }
-
-    private CameraImportLedgerStore ResolveCameraLedgerStore() =>
-        _cameraLedgerStore ??= new CameraImportLedgerStore();
 
     private CameraStagingStore ResolveCameraStagingStore() =>
         _cameraStagingStore ??= new CameraStagingStore();

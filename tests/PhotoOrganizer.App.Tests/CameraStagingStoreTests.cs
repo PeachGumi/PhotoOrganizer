@@ -1,5 +1,6 @@
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PhotoOrganizer.App;
+using PhotoOrganizer.Core;
 
 namespace PhotoOrganizer.App.Tests;
 
@@ -36,41 +37,40 @@ public sealed class CameraStagingStoreTests : IDisposable
     }
 
     [TestMethod]
-    public void CleanupPartials_RemovesOnlyPartialFiles()
+    public void CreateBatchRoot_ReturnsFreshUniqueDirectoriesThatNeverReuseResidue()
     {
         var deviceRoot = DeviceRoot();
-        Directory.CreateDirectory(deviceRoot);
-        var partial = Path.Combine(deviceRoot, ".camera-partial-abc");
-        var nested = Path.Combine(deviceRoot, "DCIM");
-        Directory.CreateDirectory(nested);
-        var nestedPartial = Path.Combine(nested, ".camera-partial-def");
-        var final = Path.Combine(nested, "R0001.JPG");
-        File.WriteAllBytes(partial, [1]);
-        File.WriteAllBytes(nestedPartial, [2]);
-        File.WriteAllBytes(final, [3]);
+        var runRoot = Path.Combine(deviceRoot, "run-stale");
+        Directory.CreateDirectory(runRoot);
+        File.WriteAllBytes(Path.Combine(runRoot, "leftover.JPG"), [1, 2, 3]);
 
-        Assert.AreEqual(2, _store.CleanupPartials(deviceRoot));
-        Assert.IsFalse(File.Exists(partial));
-        Assert.IsFalse(File.Exists(nestedPartial));
-        Assert.IsTrue(File.Exists(final), "Final staged files must survive partial cleanup.");
+        var first = _store.CreateBatchRoot(deviceRoot);
+        var second = _store.CreateBatchRoot(deviceRoot);
+
+        Assert.AreNotEqual(first, second, "Every batch must receive its own root.");
+        Assert.IsTrue(Directory.Exists(first));
+        Assert.IsTrue(Directory.Exists(second));
+        Assert.IsTrue(PathSafety.IsSameOrDescendant(first, _root, StringComparison.Ordinal));
+        Assert.AreEqual(0, Directory.EnumerateFiles(first, "*", SearchOption.AllDirectories).Count());
     }
 
     [TestMethod]
-    public void PrepareDeviceRoot_CreatesDirectoryAndCleansPartials()
+    public void CreateBatchRoot_NeverContainsPreExistingFiles()
     {
         var deviceRoot = DeviceRoot();
-        Directory.CreateDirectory(deviceRoot);
-        File.WriteAllBytes(Path.Combine(deviceRoot, ".camera-partial-x"), [1]);
-        _store.PrepareDeviceRoot(deviceRoot);
-        Assert.IsTrue(Directory.Exists(deviceRoot));
-        Assert.AreEqual(0, Directory.EnumerateFiles(deviceRoot, ".camera-partial-*").Count());
+        var root = _store.CreateBatchRoot(deviceRoot);
+        File.WriteAllBytes(Path.Combine(root, "orphan.JPG"), [9]);
+
+        var next = _store.CreateBatchRoot(deviceRoot);
+        Assert.AreEqual(0, Directory.EnumerateFiles(next, "*", SearchOption.AllDirectories).Count(),
+            "A new batch root must be empty: interrupted residue is never scanned or reused.");
     }
 
     [TestMethod]
     public void TryFinalizePartial_MovesWithoutOverwrite()
     {
         var deviceRoot = DeviceRoot();
-        _store.PrepareDeviceRoot(deviceRoot);
+        Directory.CreateDirectory(deviceRoot);
         var partial = _store.CreatePartialPath(deviceRoot);
         File.WriteAllBytes(partial, [1, 2, 3]);
         var staging = Path.Combine(deviceRoot, "DCIM", "100CAM", "R0001.JPG");
@@ -81,39 +81,44 @@ public sealed class CameraStagingStoreTests : IDisposable
     }
 
     [TestMethod]
-    public void TryFinalizePartial_ReplacesStaleSizeMismatch()
+    public void TryFinalizePartial_SizeMismatchCollision_FailsWithoutTouchingEitherFile()
     {
         var deviceRoot = DeviceRoot();
-        _store.PrepareDeviceRoot(deviceRoot);
+        Directory.CreateDirectory(deviceRoot);
         var staging = Path.Combine(deviceRoot, "R0001.JPG");
         File.WriteAllBytes(staging, [9, 9]);
         var partial = _store.CreatePartialPath(deviceRoot);
         File.WriteAllBytes(partial, [1, 2, 3]);
 
-        Assert.IsTrue(_store.TryFinalizePartial(partial, staging, 3));
-        CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, File.ReadAllBytes(staging));
+        Assert.IsFalse(_store.TryFinalizePartial(partial, staging, 3),
+            "An occupied final name must fail instead of being deleted or overwritten.");
+        CollectionAssert.AreEqual(new byte[] { 9, 9 }, File.ReadAllBytes(staging),
+            "The pre-existing file must survive byte-identical.");
+        Assert.IsTrue(File.Exists(partial), "The partial must not be consumed on failure.");
     }
 
     [TestMethod]
-    public void TryFinalizePartial_ReusesMatchingExistingFile()
+    public void TryFinalizePartial_SameSizeCollision_FailsAndLeavesBothFilesUntouched()
     {
         var deviceRoot = DeviceRoot();
-        _store.PrepareDeviceRoot(deviceRoot);
+        Directory.CreateDirectory(deviceRoot);
         var staging = Path.Combine(deviceRoot, "R0001.JPG");
         File.WriteAllBytes(staging, [7, 7, 7]);
         var partial = _store.CreatePartialPath(deviceRoot);
         File.WriteAllBytes(partial, [1, 2, 3]);
 
-        // Same size already staged: the new partial is redundant and gets dropped.
-        Assert.IsTrue(_store.TryFinalizePartial(partial, staging, 3));
+        // Same size proves nothing without a source hash: the existing file must not be
+        // passed off as the fresh download, deleted, or overwritten.
+        Assert.IsFalse(_store.TryFinalizePartial(partial, staging, 3));
         CollectionAssert.AreEqual(new byte[] { 7, 7, 7 }, File.ReadAllBytes(staging));
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, File.ReadAllBytes(partial));
     }
 
     [TestMethod]
     public void TryFinalizePartial_RefusesOutsideRoot()
     {
         var deviceRoot = DeviceRoot();
-        _store.PrepareDeviceRoot(deviceRoot);
+        Directory.CreateDirectory(deviceRoot);
         var partial = _store.CreatePartialPath(deviceRoot);
         File.WriteAllBytes(partial, [1, 2, 3]);
         var outside = Path.Combine(Path.GetTempPath(), $"outside-{Guid.NewGuid():N}.jpg");
@@ -126,7 +131,7 @@ public sealed class CameraStagingStoreTests : IDisposable
     public void TryDeleteStagedFile_DeletesVerifiedFileInsideRoot()
     {
         var deviceRoot = DeviceRoot();
-        _store.PrepareDeviceRoot(deviceRoot);
+        Directory.CreateDirectory(deviceRoot);
         var file = Path.Combine(deviceRoot, "DCIM", "R0001.JPG");
         Directory.CreateDirectory(Path.GetDirectoryName(file)!);
         File.WriteAllBytes(file, [1, 2, 3]);
@@ -178,7 +183,7 @@ public sealed class CameraStagingStoreTests : IDisposable
         var victim = Path.Combine(victimDirectory, "keep.jpg");
         File.WriteAllBytes(victim, [1]);
         var deviceRoot = DeviceRoot();
-        _store.PrepareDeviceRoot(deviceRoot);
+        Directory.CreateDirectory(deviceRoot);
         var link = Path.Combine(deviceRoot, "link");
         try
         {
@@ -201,7 +206,7 @@ public sealed class CameraStagingStoreTests : IDisposable
     public void TryDeleteStagedFile_RefusesDirectories()
     {
         var deviceRoot = DeviceRoot();
-        _store.PrepareDeviceRoot(deviceRoot);
+        Directory.CreateDirectory(deviceRoot);
         Assert.IsFalse(_store.TryDeleteStagedFile(deviceRoot));
         Assert.IsTrue(Directory.Exists(deviceRoot));
     }

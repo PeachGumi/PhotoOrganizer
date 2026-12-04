@@ -156,8 +156,8 @@ public sealed class SafetyInvariantContractTests
             && line.Contains("File.Delete(temporary)", StringComparison.Ordinal))
         || (relative == "src/PhotoOrganizer.App/StartupRegistrationService.cs"
             && line.Contains("File.Delete(plistPath)", StringComparison.Ordinal))
-        // CameraStagingStore deletes only verified staged copies or stale partials
-        // inside the app-owned staging tree, after path-confinement and regular-file checks.
+        // CameraStagingStore deletes only verified staged copies inside the app-owned
+        // staging tree, after path-confinement and regular-file checks.
         || (relative == "src/PhotoOrganizer.App/CameraStagingStore.cs"
             && line.Contains("File.Delete(path)", StringComparison.Ordinal));
 
@@ -169,7 +169,8 @@ public sealed class SafetyInvariantContractTests
         || (relative == "src/PhotoOrganizer.App/StartupRegistrationService.cs"
             && line.Contains("File.Move(temporary, plistPath, overwrite: true)", StringComparison.Ordinal))
         // CameraStagingStore promotes a verified download to its final staging name
-        // without overwriting; same-size collisions are reused instead of replaced.
+        // without overwriting; an occupied final name fails the transfer instead of
+        // being reused, deleted, or overwritten.
         || (relative == "src/PhotoOrganizer.App/CameraStagingStore.cs"
             && line.Contains("File.Move(partialPath, stagingPath, overwrite: false)", StringComparison.Ordinal));
 

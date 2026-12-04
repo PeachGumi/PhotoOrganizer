@@ -8,56 +8,6 @@ public sealed class CameraImportTests
 {
     private static readonly DateTimeOffset BaseTime = new(2026, 1, 2, 10, 0, 0, TimeSpan.Zero);
 
-    // ---------------------------------------------------------------- key tests
-
-    [TestMethod]
-    public void CameraItemKey_IsDeterministicForIdenticalInputs()
-    {
-        var item = new CameraItem("id1", "DCIM/100RICOH/R0000001.JPG", "R0000001.JPG", 1234, BaseTime, BaseTime.AddHours(1));
-
-        var first = CameraItemKey.For("sn:ABC", item);
-        var second = CameraItemKey.For("sn:ABC", item);
-
-        Assert.AreEqual(first, second);
-    }
-
-    [TestMethod]
-    public void CameraItemKey_DiffersForDeviceSizeAndTimestamps()
-    {
-        var item = new CameraItem("id1", "DCIM/R0000001.JPG", "R0000001.JPG", 1234, BaseTime, BaseTime);
-
-        var baseline = CameraItemKey.For("sn:ABC", item);
-        Assert.AreNotEqual(baseline, CameraItemKey.For("sn:XYZ", item));
-        Assert.AreNotEqual(baseline, CameraItemKey.For("sn:ABC", item with { Size = 1235 }));
-        Assert.AreNotEqual(baseline, CameraItemKey.For("sn:ABC", item with { Created = BaseTime.AddSeconds(1) }));
-        Assert.AreNotEqual(baseline, CameraItemKey.For("sn:ABC", item with { Modified = BaseTime.AddSeconds(1) }));
-        Assert.AreNotEqual(baseline, CameraItemKey.For("sn:ABC", item with { Created = null }));
-        Assert.AreNotEqual(baseline, CameraItemKey.For("sn:ABC", item with { RelativePath = "DCIM/R0000002.JPG" }));
-    }
-
-    [TestMethod]
-    public void CameraItemKey_NormalizesBackslashesAndLeadingSlashButPreservesCase()
-    {
-        var item = new CameraItem("id1", "DCIM/100/A.JPG", "A.JPG", 100, null, null);
-        var backslashes = item with { RelativePath = "DCIM\\100\\A.JPG" };
-        var leadingSlash = item with { RelativePath = "/DCIM/100/A.JPG" };
-
-        Assert.AreEqual(CameraItemKey.For("sn:X", item), CameraItemKey.For("sn:X", backslashes));
-        Assert.AreEqual(CameraItemKey.For("sn:X", item), CameraItemKey.For("sn:X", leadingSlash));
-        Assert.AreNotEqual(
-            CameraItemKey.For("sn:X", item),
-            CameraItemKey.For("sn:X", item with { RelativePath = "dcim/100/a.jpg" }));
-    }
-
-    [TestMethod]
-    public void CameraItemKey_TruncatesTimestampsToWholeUtcSeconds()
-    {
-        var item = new CameraItem("id1", "A.JPG", "A.JPG", 100, BaseTime, BaseTime);
-        var subSecond = item with { Created = BaseTime.AddMilliseconds(500), Modified = BaseTime.AddMilliseconds(999) };
-
-        Assert.AreEqual(CameraItemKey.For("sn:X", item), CameraItemKey.For("sn:X", subSecond));
-    }
-
     [TestMethod]
     public void DeviceKey_PrefersSerialThenPersistentIdThenName()
     {
@@ -68,47 +18,25 @@ public sealed class CameraImportTests
         Assert.AreEqual("name:Camera", CameraItemKey.DeviceKey(" ", " ", "Camera"));
     }
 
-    // ---------------------------------------------------------------- ledger
-
-    [TestMethod]
-    public void Ledger_IgnoresNullAndEmptyKeysAndIsOrdinal()
-    {
-        var ledger = new CameraImportLedger(["a"]);
-        ledger.Add("a");
-        ledger.Add(null!);
-        ledger.Add("");
-        ledger.Add("A");
-
-        Assert.IsTrue(ledger.Contains("a"));
-        Assert.IsTrue(ledger.Contains("A"), "Ordinal comparison must treat case as distinct.");
-        Assert.IsFalse(ledger.Contains("b"));
-        Assert.IsFalse(ledger.Contains(null!));
-        Assert.AreEqual(2, ledger.Keys.Count);
-    }
-
     // ---------------------------------------------------------------- planner filtering
 
     [TestMethod]
-    public void Plan_SkipsUnsupportedZeroLengthAndLedgeredItems()
+    public void Plan_SeparatesUnsupportedFromUnusableAndImportsEverythingSupported()
     {
         using var env = PlannerEnvironment.Create();
-        var ledger = new CameraImportLedger();
-        var ledgered = new CameraItem("l", "DCIM/ledgered.jpg", "ledgered.jpg", 100, BaseTime, BaseTime);
-        ledger.Add(CameraItemKey.For("sn:X", ledgered));
         var items = new List<CameraItem>
         {
             new("u", "DCIM/notes.txt", "notes.txt", 100, BaseTime, BaseTime),       // unsupported
             new("z", "DCIM/zero.jpg", "zero.jpg", 0, BaseTime, BaseTime),           // zero length
             new("n", "DCIM/negative.jpg", "negative.jpg", -5, BaseTime, BaseTime),  // negative length
-            ledgered,                                                                // already imported
             new("ok", "DCIM/good.jpg", "good.jpg", 100, BaseTime, BaseTime),
         };
         var planner = new CameraImportPlanner(new MediaClassifier());
 
-        var plan = planner.Plan(env.StagingRoot, "sn:X", items, ledger);
+        var plan = planner.Plan(env.StagingRoot, items);
 
-        Assert.AreEqual(1, plan.SkippedUnsupported);
-        Assert.AreEqual(1, plan.SkippedAlreadyImported);
+        Assert.AreEqual(1, plan.SkippedUnsupported, "Unsupported extensions count as out-of-scope.");
+        Assert.AreEqual(2, plan.SkippedUnusable, "Zero and negative sizes count as unusable, distinct from unsupported.");
         Assert.AreEqual(1, plan.Batches.Count);
         var planned = plan.Batches.SelectMany(b => b.Items).ToArray();
         Assert.AreEqual(1, planned.Length);
@@ -136,7 +64,7 @@ public sealed class CameraImportTests
         };
         var planner = new CameraImportPlanner(new MediaClassifier(), maxBatchBytes: 250);
 
-        var plan = planner.Plan(env.StagingRoot, "sn:X", items, new CameraImportLedger());
+        var plan = planner.Plan(env.StagingRoot, items);
 
         var ordered = plan.Batches.SelectMany(b => b.Items).Select(i => i.Item.Name).ToArray();
         CollectionAssert.AreEqual(new[] { "a.jpg", "b.jpg", "m.jpg", "c.jpg", "x.jpg", "y.jpg" }, ordered);
@@ -162,7 +90,7 @@ public sealed class CameraImportTests
         };
         var planner = new CameraImportPlanner(new MediaClassifier(), maxBatchBytes: 100);
 
-        var plan = planner.Plan(env.StagingRoot, "sn:X", items, new CameraImportLedger());
+        var plan = planner.Plan(env.StagingRoot, items);
 
         Assert.AreEqual(3, plan.Batches.Count);
         var hugeBatch = plan.Batches.Single(b => b.Items.Any(i => i.Item.Name == "huge.jpg"));
@@ -188,7 +116,7 @@ public sealed class CameraImportTests
         };
         var planner = new CameraImportPlanner(new MediaClassifier());
 
-        var plan = planner.Plan(env.StagingRoot, "sn:X", items, new CameraImportLedger());
+        var plan = planner.Plan(env.StagingRoot, items);
 
         var planned = plan.Batches.SelectMany(b => b.Items).ToArray();
         Assert.AreEqual(items.Count, planned.Length);
@@ -221,7 +149,7 @@ public sealed class CameraImportTests
         };
         var planner = new CameraImportPlanner(new MediaClassifier());
 
-        var plan = planner.Plan(env.StagingRoot, "sn:X", items, new CameraImportLedger());
+        var plan = planner.Plan(env.StagingRoot, items);
 
         var names = plan.Batches.SelectMany(b => b.Items)
             .Select(i => Path.GetFileName(i.StagingPath))
@@ -232,78 +160,30 @@ public sealed class CameraImportTests
         Assert.AreEqual(3, names.Distinct(StringComparer.OrdinalIgnoreCase).Count());
     }
 
-    // ---------------------------------------------------------------- AlreadyStaged
+    // ---------------------------------------------------------------- fresh-root contract
 
     [TestMethod]
-    public void Plan_AlreadyStagedOnlyWhenRegularFileLengthMatches()
+    public void Plan_NeverInspectsOrReusesStagingDiskContents()
     {
+        // The planner receives a fresh, dedicated root per batch and must not look at
+        // the disk at all: even an attacker-planted same-name same-size file must not
+        // influence staging names, because reusing it could pass off foreign content as
+        // a camera original. In-plan collisions still get suffixes.
         using var env = PlannerEnvironment.Create();
         var item = new CameraItem("1", "DCIM/photo.jpg", "photo.jpg", 5, BaseTime, null);
         var planner = new CameraImportPlanner(new MediaClassifier());
 
-        var firstPass = planner.Plan(env.StagingRoot, "sn:X", [item], new CameraImportLedger());
+        var firstPass = planner.Plan(env.StagingRoot, [item]);
         var planned = firstPass.Batches.SelectMany(b => b.Items).Single();
-        Assert.IsFalse(planned.AlreadyStaged);
-
         Directory.CreateDirectory(Path.GetDirectoryName(planned.StagingPath)!);
         File.WriteAllBytes(planned.StagingPath, new byte[5]);
 
-        var secondPass = planner.Plan(env.StagingRoot, "sn:X", [item], new CameraImportLedger());
-        Assert.IsTrue(secondPass.Batches.SelectMany(b => b.Items).Single().AlreadyStaged);
-    }
-
-    [TestMethod]
-    public void Plan_LengthMismatchOnDiskWarnsAndAssignsAlternateName()
-    {
-        using var env = PlannerEnvironment.Create();
-        var item = new CameraItem("1", "DCIM/photo.jpg", "photo.jpg", 5, BaseTime, null);
-        var planner = new CameraImportPlanner(new MediaClassifier());
-
-        var firstPass = planner.Plan(env.StagingRoot, "sn:X", [item], new CameraImportLedger());
-        var original = firstPass.Batches.SelectMany(b => b.Items).Single().StagingPath;
-        Directory.CreateDirectory(Path.GetDirectoryName(original)!);
-        File.WriteAllBytes(original, new byte[9]); // wrong length: do not trust or reuse
-
-        var plan = planner.Plan(env.StagingRoot, "sn:X", [item], new CameraImportLedger());
-
-        var replanned = plan.Batches.SelectMany(b => b.Items).Single();
-        Assert.IsFalse(replanned.AlreadyStaged);
-        Assert.AreNotEqual(original, replanned.StagingPath);
-        StringAssert.Contains(Path.GetFileName(replanned.StagingPath), "_2");
-        Assert.IsTrue(plan.Warnings.Any(w => w.Contains("photo.jpg")), "Length mismatch must produce a warning.");
-        Assert.AreEqual(9, new FileInfo(original).Length, "The mismatched file must not be touched.");
-    }
-
-    [TestMethod]
-    public void Plan_SymlinkAtStagingPath_IsNeverTrustedAsAlreadyStaged()
-    {
-        using var env = PlannerEnvironment.Create();
-        var item = new CameraItem("1", "DCIM/photo.jpg", "photo.jpg", 5, BaseTime, null);
-        var planner = new CameraImportPlanner(new MediaClassifier());
-
-        var firstPass = planner.Plan(env.StagingRoot, "sn:X", [item], new CameraImportLedger());
-        var original = firstPass.Batches.SelectMany(b => b.Items).Single().StagingPath;
-        Directory.CreateDirectory(Path.GetDirectoryName(original)!);
-
-        // Even a symlink whose target has exactly the right length must not count as staged.
-        var decoy = Path.Combine(env.StagingRoot, "decoy.bin");
-        File.WriteAllBytes(decoy, new byte[5]);
-        try
-        {
-            File.CreateSymbolicLink(original, decoy);
-        }
-        catch (Exception ex) when (ex is PlatformNotSupportedException or UnauthorizedAccessException or IOException)
-        {
-            Assert.Inconclusive($"Symbolic links unavailable: {ex.Message}");
-            return;
-        }
-
-        var plan = planner.Plan(env.StagingRoot, "sn:X", [item], new CameraImportLedger());
-
-        var replanned = plan.Batches.SelectMany(b => b.Items).Single();
-        Assert.IsFalse(replanned.AlreadyStaged);
-        Assert.AreNotEqual(original, replanned.StagingPath);
-        StringAssert.Contains(Path.GetFileName(replanned.StagingPath), "_2");
+        var secondPass = planner.Plan(env.StagingRoot, [item]);
+        var replanned = secondPass.Batches.SelectMany(b => b.Items).Single();
+        Assert.AreEqual(planned.StagingPath, replanned.StagingPath,
+            "Planning must be purely deterministic and must not react to files on disk.");
+        Assert.IsFalse(secondPass.Warnings.Any(w => w.Contains("photo.jpg")),
+            "No disk-derived warnings are produced when the disk is never inspected.");
     }
 
     // ---------------------------------------------------------------- ScanStagedCameraFolder + ImportAsync
