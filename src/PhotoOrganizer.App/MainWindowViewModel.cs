@@ -13,7 +13,6 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
     private readonly CameraCardRootResolver _cardRoots;
     private readonly IStorageEjectService _storageEjectService;
     private readonly IAppPreferencesStore _preferencesStore;
-    private readonly IStartupRegistrationService _startupRegistration = new StartupRegistrationService();
     private readonly List<string> _logLines = [];
     private readonly List<string> _pendingCards = [];
     private readonly object _importStartGate = new();
@@ -54,7 +53,6 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
     private string _safetyDetail = "判定対象: JPG/JPEG・設定済みRAW・MOV/MP4。その他の形式は取り込み・判定対象外です。";
     private IBrush _safetyBrush = Brushes.DarkOrange;
     private bool _showSafetyPanel;
-    private bool _autoStart;
 
     public MainWindowViewModel(
         IStorageVolumeProvider volumeProvider,
@@ -104,7 +102,6 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
         var preferences = _preferencesStore.Load();
         _destinationPath = preferences.DestinationPath;
         _rawExtensionsText = string.Join(", ", preferences.RawExtensions);
-        _autoStart = _startupRegistration.IsEnabled();
         _classifier = new MediaClassifier(MediaClassifier.ParseRawExtensions(_rawExtensionsText));
         _coordinator = CreateCoordinator();
 
@@ -296,26 +293,6 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
         }
     }
 
-    public bool AutoStart
-    {
-        get => _autoStart;
-        set
-        {
-            if (value == _autoStart) return;
-
-            if (_startupRegistration.SetEnabled(value, out var error))
-            {
-                SetField(ref _autoStart, value);
-                AppendLog(value ? "ログイン時自動起動を有効にしました。" : "ログイン時自動起動を無効にしました。");
-                return;
-            }
-
-            AppendLog($"ログイン時自動起動の設定に失敗しました: {error}");
-            SetField(ref _autoStart, _startupRegistration.IsEnabled());
-        }
-    }
-
-    public bool AutoStartSupported => _startupRegistration.IsSupported;
     public bool IsBusy => _isScanning || _isProcessing || _isEjecting;
     public bool IsProcessing => _isProcessing;
     public bool IsEjecting => _isEjecting;

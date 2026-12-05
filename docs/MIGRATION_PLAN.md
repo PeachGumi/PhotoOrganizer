@@ -49,13 +49,13 @@ Reproduce the useful workflows from both applications in Avalonia:
 - progress and explicit copy-complete vs verified-safe states;
 - queued second-card indication;
 - RAW extension configuration;
-- login auto-start through platform adapters;
-- a shared Avalonia tray/menu-bar resident mode on Windows and macOS;
-- idle window close hides the window while camera-card monitoring remains active;
-- tray/menu-bar Show and explicit Quit actions;
-- a `StartInBackground` preference independent from login auto-start;
-- hidden startup still scans already-mounted camera cards and automatically shows the workflow when a card is detected;
 - normal quit is rejected while an import is active.
+
+Note (retired 2026-12): the login auto-start, tray/menu-bar resident mode, hidden idle-close,
+and `StartInBackground` preference originally listed in this phase were later removed.
+The application is now a normal foreground application: launching shows the main window,
+closing it exits, and camera-card monitoring is only active while the app runs.
+Legacy startup registrations created by those versions are cleaned up once at startup.
 
 Safety approval is never persisted with UI preferences. Restarting the process always returns reuse approval to an unverified state.
 
