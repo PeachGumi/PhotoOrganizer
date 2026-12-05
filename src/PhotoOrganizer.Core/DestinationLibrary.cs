@@ -2,7 +2,16 @@ namespace PhotoOrganizer.Core;
 
 public sealed record BackupLookupResult(
     IReadOnlySet<string> MatchedSources,
-    IReadOnlyList<string> Errors);
+    IReadOnlyList<string> Errors)
+{
+    /// <summary>
+    /// The destination index built for this lookup. Final verification reuses it
+    /// (augmented with this run's copy results) instead of rescanning the library;
+    /// a stale index can only hide candidates, and every match is still proven by
+    /// a fresh post-durability SHA-256 read.
+    /// </summary>
+    internal DestinationFileIndex? FileIndex { get; init; }
+}
 
 public sealed class DestinationLibrary
 {
@@ -62,6 +71,9 @@ public sealed class DestinationLibrary
             progress: indexProgress);
         var errors = destinationIndex.Errors.ToList();
         var destinationHashCache = new AsyncHashCache(_hasher, _hashStore);
+        // Memoizes only the pre-hash candidate path validations within this
+        // invocation. The post-hash re-validation in LookupSourceAsync never uses it.
+        var validationCache = new PathValidationCache();
         var sources = sourceFiles
             .Select(Path.GetFullPath)
             .Distinct(PathComparer.Instance)
@@ -77,6 +89,7 @@ public sealed class DestinationLibrary
                     sources[sourceIndex],
                     destinationIndex.FilesBySize,
                     destinationHashCache,
+                    validationCache,
                     cancellationToken).ConfigureAwait(false);
             }
         }
@@ -97,6 +110,7 @@ public sealed class DestinationLibrary
                         sources[sourceIndex],
                         destinationIndex.FilesBySize,
                         destinationHashCache,
+                        validationCache,
                         token).ConfigureAwait(false);
                 }).ConfigureAwait(false);
         }
@@ -109,13 +123,14 @@ public sealed class DestinationLibrary
             errors.AddRange(result.Errors);
         }
 
-        return new BackupLookupResult(matched, errors);
+        return new BackupLookupResult(matched, errors) { FileIndex = destinationIndex };
     }
 
     private async Task<LookupResult> LookupSourceAsync(
         string source,
         Dictionary<long, List<string>> filesBySize,
         AsyncHashCache destinationHashCache,
+        PathValidationCache validationCache,
         CancellationToken cancellationToken)
     {
         var errors = new List<string>();
@@ -152,9 +167,14 @@ public sealed class DestinationLibrary
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                if (!PathSafety.TryValidateDirectFilesystemPath(candidate, out var candidatePathError))
+                // Pre-hash validation is memoized within this invocation only. Any
+                // replacement after this point is caught by the unmemoized re-validation
+                // after hashing, before the candidate can prove a backup.
+                string? candidatePathError;
+                var preValidation = validationCache.Validate(candidate);
+                if (!preValidation.Valid)
                 {
-                    errors.Add($"{candidate}: destination path is not direct: {candidatePathError}");
+                    errors.Add($"{candidate}: destination path is not direct: {preValidation.Error}");
                     continue;
                 }
 

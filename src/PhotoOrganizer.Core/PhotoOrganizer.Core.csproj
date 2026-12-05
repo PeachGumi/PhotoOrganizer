@@ -8,4 +8,8 @@
   <ItemGroup>
     <PackageReference Include="MetadataExtractor" Version="2.9.3" />
   </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="PhotoOrganizer.Core.Tests" />
+  </ItemGroup>
 </Project>
