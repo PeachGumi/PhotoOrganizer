@@ -238,6 +238,7 @@ public sealed class CameraWorkflowTests
         Assert.AreEqual(0, environment.Service.DownloadCalls);
         StringAssert.Contains(viewModel.CameraStatusText, "接続中");
         StringAssert.Contains(viewModel.CameraStatusText, "FAKE GR");
+        Assert.IsTrue(viewModel.CameraCardStatusText.StartsWith("接続中", StringComparison.Ordinal), viewModel.CameraCardStatusText);
         Assert.IsTrue(viewModel.CanImportFromCamera,
             "The manual「カメラから取り込む」button must be enabled once a camera is connected.");
     }

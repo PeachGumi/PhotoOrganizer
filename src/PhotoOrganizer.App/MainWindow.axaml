@@ -6,7 +6,7 @@
         Title="Photo Organizer"
         Icon="/Assets/photo-organizer-icon.ico"
         Width="940"
-        Height="640"
+        Height="668"
         MinWidth="760"
         MinHeight="560"
         RequestedThemeVariant="Dark"
@@ -22,6 +22,8 @@
     <SolidColorBrush x:Key="AccentStrongBrush">#8ACDBB</SolidColorBrush>
     <SolidColorBrush x:Key="WarningBrush">#D7AE73</SolidColorBrush>
     <SolidColorBrush x:Key="WarningSurfaceBrush">#30281E</SolidColorBrush>
+    <SolidColorBrush x:Key="CardSelectedBorderBrush">#5E9C8C</SolidColorBrush>
+    <SolidColorBrush x:Key="CardSelectedBrush">#1A2A26</SolidColorBrush>
   </Window.Resources>
 
   <Window.Styles>
@@ -84,6 +86,55 @@
       <Setter Property="Foreground" Value="{StaticResource AccentBrush}" />
       <Setter Property="Background" Value="#263231" />
     </Style>
+
+    <!-- 取り込み元カード: RadioButton をカード状に。選択状態は枠色と右上の丸で示す。 -->
+    <Style Selector="RadioButton.sourceCard">
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="MinHeight" Value="0" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+      <Setter Property="VerticalContentAlignment" Value="Stretch" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="VerticalAlignment" Value="Stretch" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Grid>
+            <Border Background="{StaticResource SoftSurfaceBrush}"
+                    BorderBrush="{StaticResource BorderBrush}"
+                    BorderThickness="2"
+                    CornerRadius="9"
+                    Padding="10,9">
+              <ContentPresenter Content="{TemplateBinding Content}"
+                                ContentTemplate="{TemplateBinding ContentTemplate}" />
+            </Border>
+            <Border x:Name="Ring"
+                    Width="11" Height="11" CornerRadius="6"
+                    HorizontalAlignment="Right" VerticalAlignment="Top"
+                    Margin="0,8,8,0"
+                    Background="Transparent"
+                    BorderBrush="{StaticResource SubtleForeground}"
+                    BorderThickness="1" />
+          </Grid>
+        </ControlTemplate>
+      </Setter>
+    </Style>
+    <Style Selector="RadioButton.sourceCard:pointerover /template/ Border">
+      <Setter Property="BorderBrush" Value="{StaticResource MutedForeground}" />
+    </Style>
+    <Style Selector="RadioButton.sourceCard:checked /template/ Border">
+      <Setter Property="Background" Value="{StaticResource CardSelectedBrush}" />
+      <Setter Property="BorderBrush" Value="{StaticResource CardSelectedBorderBrush}" />
+    </Style>
+    <Style Selector="RadioButton.sourceCard:checked /template/ Border#Ring">
+      <Setter Property="Background" Value="{StaticResource AccentBrush}" />
+      <Setter Property="BorderBrush" Value="{StaticResource AccentBrush}" />
+    </Style>
+    <Style Selector="RadioButton.sourceCard:disabled">
+      <Setter Property="Opacity" Value="0.55" />
+    </Style>
+    <Style Selector="TextBlock.cardTitle">
+      <Setter Property="FontSize" Value="13" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
   </Window.Styles>
 
   <Grid Margin="16" RowDefinitions="Auto,Auto,*" RowSpacing="10">
@@ -94,7 +145,7 @@
       <StackPanel Grid.Column="1" Spacing="0" VerticalAlignment="Center">
         <TextBlock Text="Photo Organizer" FontSize="18" FontWeight="SemiBold"
                    AutomationProperties.HeadingLevel="1" />
-        <TextBlock Text="SDカードから写真・動画を安全に取り込み"
+        <TextBlock Text="SDカード・カメラから写真・動画を安全に取り込み"
                    Classes="caption" />
       </StackPanel>
       <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6"
@@ -131,6 +182,7 @@
 
     <Grid Grid.Row="2" ColumnDefinitions="*,*" ColumnSpacing="10">
       <Border Classes="surface" Padding="13">
+        <Grid RowDefinitions="*,Auto" RowSpacing="10">
         <StackPanel Spacing="10">
           <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
             <TextBlock Text="取り込み" Classes="sectionTitle"
@@ -141,9 +193,75 @@
                        VerticalAlignment="Center" />
           </Grid>
 
-          <StackPanel Spacing="5">
+          <!-- 取り込み元の2択カード (カメラ取り込みに対応した環境のみ)。 -->
+          <StackPanel IsVisible="{Binding CameraImportAvailable}" Spacing="5">
+            <TextBlock Text="取り込み元" Classes="label" />
+            <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
+              <RadioButton Classes="sourceCard"
+                           GroupName="ImportSource"
+                           IsChecked="{Binding IsSdImportSource, Mode=TwoWay}"
+                           IsEnabled="{Binding !IsBusy}"
+                           TabIndex="0"
+                           AutomationProperties.Name="取り込み元: SDカード">
+                <Grid RowDefinitions="Auto,Auto,Auto" RowSpacing="5">
+                  <TextBlock Classes="cardTitle" Text="SDカード" Margin="0,0,14,0" />
+                  <StackPanel Grid.Row="1" Spacing="3">
+                    <TextBlock Text="{Binding SelectedSdDisplay}"
+                               FontSize="12"
+                               TextWrapping="NoWrap"
+                               TextTrimming="CharacterEllipsis"
+                               ToolTip.Tip="{Binding SelectedSdDisplay}"
+                               AutomationProperties.Name="選択中のSDカード" />
+                    <TextBlock IsVisible="{Binding ShowMediaSummary}"
+                               Text="{Binding CountLabel}"
+                               FontSize="11" FontWeight="SemiBold"
+                               Foreground="{StaticResource AccentStrongBrush}" />
+                    <TextBlock IsVisible="{Binding HasPendingCards}"
+                               Text="{Binding PendingSdText}"
+                               Classes="caption"
+                               TextWrapping="Wrap" />
+                  </StackPanel>
+                  <Button x:Name="SdSelectButton"
+                          Grid.Row="2" Classes="compact" Content="選択…"
+                          Click="SelectSd_Click"
+                          IsEnabled="{Binding !IsBusy}"
+                          HorizontalAlignment="Left"
+                          AutomationProperties.Name="SDカードを選択" />
+                </Grid>
+              </RadioButton>
+
+              <RadioButton Grid.Column="1"
+                           Classes="sourceCard"
+                           GroupName="ImportSource"
+                           IsChecked="{Binding IsCameraImportSource, Mode=TwoWay}"
+                           IsEnabled="{Binding !IsBusy}"
+                           TabIndex="1"
+                           AutomationProperties.Name="取り込み元: カメラ">
+                <Grid RowDefinitions="Auto,Auto" RowSpacing="5">
+                  <TextBlock Classes="cardTitle" Text="カメラ (USB接続)" Margin="0,0,14,0" />
+                  <StackPanel Grid.Row="1" Spacing="3">
+                    <TextBlock Text="{Binding CameraCardStatusText}"
+                               FontSize="12"
+                               TextWrapping="Wrap"
+                               AutomationProperties.Name="カメラ接続状態" />
+                    <TextBlock IsVisible="{Binding !HasConnectedCameras}"
+                               Text="USBケーブルでカメラを接続してください"
+                               Classes="caption"
+                               TextWrapping="Wrap" />
+                    <TextBlock IsVisible="{Binding HasCameraDetail}"
+                               Text="{Binding CameraDetailText}"
+                               Classes="caption"
+                               TextWrapping="Wrap" />
+                  </StackPanel>
+                </Grid>
+              </RadioButton>
+            </Grid>
+          </StackPanel>
+
+          <!-- カメラ取り込みに未対応の環境では従来どおり SD のみ。 -->
+          <StackPanel IsVisible="{Binding !CameraImportAvailable}" Spacing="5">
             <Label Classes="fieldLabel"
-                   Target="SdSelectButton"
+                   Target="SdSelectFallbackButton"
                    Content="SDカード" />
             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
               <Border Classes="soft" Padding="9,7">
@@ -163,39 +281,13 @@
                              TextWrapping="Wrap" />
                 </StackPanel>
               </Border>
-              <Button x:Name="SdSelectButton"
+              <Button x:Name="SdSelectFallbackButton"
                       Grid.Column="1" Content="選択…"
                       Click="SelectSd_Click"
                       IsEnabled="{Binding !IsBusy}"
                       VerticalAlignment="Top"
                       TabIndex="0"
                       AutomationProperties.Name="SDカードを選択" />
-            </Grid>
-          </StackPanel>
-
-          <StackPanel IsVisible="{Binding CameraImportAvailable}" Spacing="5">
-            <Label Classes="fieldLabel"
-                   Target="CameraImportButton"
-                   Content="カメラ (USB接続)" />
-            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
-              <Border Classes="soft" Padding="9,7">
-                <StackPanel Spacing="3">
-                  <TextBlock Text="{Binding CameraStatusText}"
-                             TextWrapping="Wrap"
-                             AutomationProperties.Name="カメラ接続状態" />
-                  <TextBlock IsVisible="{Binding HasCameraDetail}"
-                             Text="{Binding CameraDetailText}"
-                             Classes="caption"
-                             TextWrapping="Wrap" />
-                </StackPanel>
-              </Border>
-              <Button x:Name="CameraImportButton"
-                      Grid.Column="1" Content="カメラから取り込む"
-                      Click="CameraImport_Click"
-                      IsEnabled="{Binding CanImportFromCamera}"
-                      VerticalAlignment="Top"
-                      TabIndex="10"
-                      AutomationProperties.Name="カメラから取り込む" />
             </Grid>
           </StackPanel>
 
@@ -209,13 +301,13 @@
                        IsEnabled="{Binding !IsBusy}"
                        PlaceholderText="写真ライブラリの保存先"
                        LostFocus="Destination_LostFocus"
-                       TabIndex="1"
+                       TabIndex="2"
                        AutomationProperties.Name="写真の保存先"
                        AutomationProperties.IsRequiredForForm="True" />
               <Button Grid.Column="1" Classes="compact" Content="選択…"
                       Click="SelectDestination_Click"
                       IsEnabled="{Binding !IsBusy}"
-                      TabIndex="2"
+                      TabIndex="3"
                       AutomationProperties.Name="写真の保存先を選択" />
             </Grid>
           </StackPanel>
@@ -223,12 +315,12 @@
           <StackPanel Spacing="5">
             <Label Classes="fieldLabel"
                    Target="EventNameTextBox"
-                   Content="イベント名" />
+                   Content="イベント名 (必須)" />
             <TextBox x:Name="EventNameTextBox"
                      Text="{Binding EventName, Mode=TwoWay}"
                      IsEnabled="{Binding !IsBusy}"
                      PlaceholderText="例: 京都旅行"
-                     TabIndex="3"
+                     TabIndex="4"
                      AutomationProperties.Name="イベント名"
                      AutomationProperties.IsRequiredForForm="True" />
           </StackPanel>
@@ -246,39 +338,49 @@
                        ToolTip.Tip="{Binding InputValidationMessage}" />
           </Border>
         </StackPanel>
+          <!-- 手順の最後: 保存先プレビューと開始ボタン (左列の下端に固定)。 -->
+        <Border Grid.Row="1" Classes="soft" Padding="10">
+          <StackPanel Spacing="7">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+              <StackPanel Spacing="2" VerticalAlignment="Center">
+                <TextBlock Text="保存先プレビュー" Classes="label" />
+                <TextBlock x:Name="DestinationPreviewText"
+                           FontFamily="monospace" FontSize="11"
+                           Foreground="{StaticResource AccentStrongBrush}"
+                           TextWrapping="Wrap"
+                           AutomationProperties.Name="保存先プレビュー" />
+              </StackPanel>
+              <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6"
+                          VerticalAlignment="Center">
+                <Button Content="キャンセル"
+                        Click="Cancel_Click"
+                        IsVisible="{Binding CanCancel}"
+                        IsEnabled="{Binding CanCancel}"
+                        TabIndex="6"
+                        AutomationProperties.Name="取り込みをキャンセル" />
+                <Button Classes="primary" Content="取り込み開始"
+                        Click="Import_Click"
+                        IsVisible="{Binding ShowStartButton}"
+                        IsEnabled="{Binding CanImport}"
+                        IsDefault="True"
+                        TabIndex="5"
+                        AutomationProperties.Name="取り込みを開始" />
+              </StackPanel>
+            </Grid>
+            <TextBlock IsVisible="{Binding HasImportBlockReason}"
+                       Text="{Binding ImportBlockReason}"
+                       FontSize="11"
+                       Foreground="{StaticResource WarningBrush}"
+                       TextWrapping="Wrap"
+                       AutomationProperties.Name="取り込みを開始できない理由" />
+          </StackPanel>
+        </Border>
+        </Grid>
       </Border>
 
       <Grid Grid.Column="1" RowDefinitions="Auto,*,Auto" RowSpacing="10">
-        <Border Classes="surface" Padding="13">
+        <Border Classes="surface" Padding="13" IsVisible="{Binding IsBusy}">
           <StackPanel Spacing="10">
-            <Border Classes="soft" Padding="10">
-              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
-                <StackPanel Spacing="2" VerticalAlignment="Center">
-                  <TextBlock Text="保存先プレビュー" Classes="label" />
-                  <TextBlock x:Name="DestinationPreviewText"
-                             FontFamily="monospace" FontSize="11"
-                             Foreground="{StaticResource AccentStrongBrush}"
-                             TextWrapping="Wrap"
-                             AutomationProperties.Name="保存先プレビュー" />
-                </StackPanel>
-                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6"
-                            VerticalAlignment="Center">
-                  <Button Content="キャンセル"
-                          Click="Cancel_Click"
-                          IsVisible="{Binding CanCancel}"
-                          IsEnabled="{Binding CanCancel}"
-                          TabIndex="5"
-                          AutomationProperties.Name="取り込みをキャンセル" />
-                  <Button Classes="primary" Content="取り込み開始"
-                          Click="Import_Click"
-                          IsVisible="{Binding !IsSafeToReuseCurrentCard}"
-                          IsEnabled="{Binding CanImport}"
-                          IsDefault="True"
-                          TabIndex="4"
-                          AutomationProperties.Name="取り込みを開始" />
-                </StackPanel>
-              </Grid>
-            </Border>
 
             <StackPanel IsVisible="{Binding IsBusy}" Spacing="5">
               <ProgressBar Minimum="0" Maximum="{Binding ProgressMaximum}"
@@ -320,7 +422,7 @@
                         Content="安全に取り出す"
                         Click="EjectSd_Click"
                         IsEnabled="{Binding CanEjectSelectedSd}"
-                        TabIndex="6"
+                        TabIndex="7"
                         VerticalAlignment="Top"
                         AutomationProperties.Name="SDカードを安全に取り出す" />
               </Grid>
@@ -350,7 +452,7 @@
             <Button Grid.Column="1" Content="保存先を開く"
                     Click="OpenDestination_Click"
                     IsEnabled="{Binding !IsBusy}"
-                    TabIndex="7"
+                    TabIndex="8"
                     VerticalAlignment="Center"
                     AutomationProperties.Name="直前の取り込み先を開く" />
           </Grid>

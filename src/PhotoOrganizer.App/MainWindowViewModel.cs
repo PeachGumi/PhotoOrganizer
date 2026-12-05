@@ -32,6 +32,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
     private bool _isSafeToReuseCurrentCard;
     private int _destinationValidationGeneration;
     private bool _destinationNeedsReselection;
+    private bool _isCameraImportSource;
     private bool _disposed;
 
     private string _destinationPath;
@@ -277,7 +278,10 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
 
     public bool ShowSafetyPanel
     {
-        get => _showSafetyPanel;
+        // Card reuse safety only concerns the SD card workflow; while the camera is
+        // the chosen source the panel stays out of the way. The stored state is
+        // preserved so switching back to SD restores the exact verdict.
+        get => _showSafetyPanel && !IsCameraImportSource;
         private set => SetField(ref _showSafetyPanel, value);
     }
 
@@ -289,9 +293,14 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
             if (!SetField(ref _isSafeToReuseCurrentCard, value)) return;
             OnPropertyChanged(nameof(CanImport));
             OnPropertyChanged(nameof(CanEjectSelectedSd));
+            OnPropertyChanged(nameof(ShowStartButton));
             RaiseWorkflowState();
         }
     }
+
+    // Hiding start on a verified card is an SD-card rule: reuse means the same card
+    // must not be imported twice, but it has nothing to do with a camera import.
+    public bool ShowStartButton => IsCameraImportSource || !IsSafeToReuseCurrentCard;
 
     public bool DestinationNeedsReselection
     {
@@ -310,13 +319,97 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
     public bool HasSelectedSd => !string.IsNullOrWhiteSpace(SelectedSdContextPath);
     public bool ShowMediaSummary => _scanSession is not null;
     public string SelectedSdDisplay => HasSelectedSd ? SelectedSdContextPath : "未選択";
+    /// <summary>True while the camera source card is chosen instead of the SD card.</summary>
+    public bool IsCameraImportSource
+    {
+        get => _isCameraImportSource;
+        set
+        {
+            if (value) TrySelectCameraSource();
+            else TrySelectSdSource();
+        }
+    }
+
+    public bool IsSdImportSource
+    {
+        get => !_isCameraImportSource;
+        set
+        {
+            if (value) TrySelectSdSource();
+            else TrySelectCameraSource();
+        }
+    }
+
     public bool CanImport => !IsBusy
-        && !IsSafeToReuseCurrentCard
+        && !(IsSdImportSource && IsSafeToReuseCurrentCard)
         && !DestinationNeedsReselection
         && !HasInputValidationError
-        && _scanSession is not null
         && !string.IsNullOrWhiteSpace(DestinationPath)
-        && !string.IsNullOrWhiteSpace(EventName);
+        && !string.IsNullOrWhiteSpace(EventName)
+        && (IsCameraImportSource
+            ? CameraImportAvailable && HasConnectedCameras
+            : _scanSession is not null);
+
+    /// <summary>Short single-line reason shown beside the start button when it is disabled.</summary>
+    public string ImportBlockReason
+    {
+        get
+        {
+            if (CanImport || IsBusy) return string.Empty;
+            if (IsCameraImportSource)
+            {
+                if (!HasConnectedCameras) return "カメラが接続されていません";
+            }
+            else
+            {
+                if (IsSafeToReuseCurrentCard) return string.Empty;
+                if (_scanSession is null)
+                {
+                    return HasSelectedSd
+                        ? "SDカードの確認が完了していません。カードを挿し直すか選択し直してください"
+                        : "SDカードが挿入されていません";
+                }
+            }
+            if (DestinationNeedsReselection) return "保存先を選び直してください";
+            if (string.IsNullOrWhiteSpace(DestinationPath)) return "保存先が未設定です";
+            if (string.IsNullOrWhiteSpace(EventName)) return "イベント名が未入力です";
+            if (HasInputValidationError) return InputValidationMessage;
+            return string.Empty;
+        }
+    }
+
+    public bool HasImportBlockReason => !string.IsNullOrWhiteSpace(ImportBlockReason);
+
+    // The user can freely pick either source card while idle; picking one never starts
+    // anything by itself. While a scan/import/eject runs, selection is locked so the
+    // active workflow cannot silently switch sources underneath.
+    internal bool TrySelectSdSource()
+    {
+        if (_disposed || IsBusy || !_isCameraImportSource) return !_isCameraImportSource;
+        ApplyImportSource(camera: false);
+        return true;
+    }
+
+    internal bool TrySelectCameraSource()
+    {
+        if (_disposed || IsBusy || !CameraImportAvailable || _isCameraImportSource) return _isCameraImportSource;
+        ApplyImportSource(camera: true);
+        return true;
+    }
+
+    private void ApplyImportSource(bool camera)
+    {
+        if (_isCameraImportSource == camera) return;
+        _isCameraImportSource = camera;
+        OnPropertyChanged(nameof(IsCameraImportSource));
+        OnPropertyChanged(nameof(IsSdImportSource));
+        OnPropertyChanged(nameof(ShowSafetyPanel));
+        OnPropertyChanged(nameof(CanImport));
+        OnPropertyChanged(nameof(ShowStartButton));
+        RefreshLightweightInputValidation();
+        RaiseCommandState();
+    }
+
     public bool CanCancel => _isScanning || _isProcessing;
     public int PendingSdCount => _pendingCards.Count;
     public bool HasPendingCards => PendingSdCount > 0;
@@ -331,6 +424,13 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
             if (_isScanning) return "SDカードを確認しています";
             if (_isProcessing) return "取り込みと安全確認を実行しています";
             if (_isEjecting) return "SDカードを取り出しています";
+            if (IsCameraImportSource)
+            {
+                if (!HasConnectedCameras) return "USBケーブルでカメラを接続してください";
+                if (string.IsNullOrWhiteSpace(DestinationPath)) return "保存先を選択してください";
+                if (string.IsNullOrWhiteSpace(EventName)) return "イベント名を入力してください";
+                return "カメラから取り込む準備ができました";
+            }
             if (IsSafeToReuseCurrentCard && _scanSession is not null) return "取り込みと検証が完了しました";
             if (_scanSession is null && HasSelectedSd) return "SDカードを再選択してください";
             if (_scanSession is null) return "SDカードを選択してください";
@@ -364,6 +464,11 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
                 return "カード全体をスキャンして、対象ファイルとストレージの状態を確認しています。完了までカードを取り外さないでください。";
             }
 
+            if (_isProcessing && IsCameraImportSource)
+            {
+                return "カメラから転送したファイルを保存先へコピーし、実ファイルとSHA-256を照合します。完了までカメラを取り外さないでください。";
+            }
+
             if (_isProcessing)
             {
                 return "コピー後にSDカードを再スキャンし、保存先の実ファイルとSHA-256を照合します。完了表示までカードを取り外さないでください。";
@@ -372,6 +477,23 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
             if (_isEjecting)
             {
                 return "SDカードを安全に取り出しています。完了するまでカードや保存先を変更しないでください。";
+            }
+
+            if (IsCameraImportSource)
+            {
+                if (!HasConnectedCameras)
+                {
+                    return "カメラの電源を入れ、USBケーブルで接続してください。接続するとこの画面で取り込めるようになります。";
+                }
+                if (string.IsNullOrWhiteSpace(DestinationPath))
+                {
+                    return "写真ライブラリの親フォルダを指定してください。保存先は次回起動時も保持されます。";
+                }
+                if (string.IsNullOrWhiteSpace(EventName))
+                {
+                    return "この撮影を識別できる短い名前を入力してください。例: 旅行、運動会、撮影会。";
+                }
+                return "カメラ内の対応する写真・動画をすべて転送して取り込みます。カメラの内容は読み取り専用で、カメラ側は変更されません。";
             }
 
             if (IsSafeToReuseCurrentCard && _scanSession is not null)
@@ -673,7 +795,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
         var message = string.Empty;
         var session = _scanSession;
 
-        if (session is not null && !string.IsNullOrWhiteSpace(DestinationPath))
+        if (!IsCameraImportSource && session is not null && !string.IsNullOrWhiteSpace(DestinationPath))
         {
             try
             {
@@ -835,6 +957,8 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
     {
         OnPropertyChanged(nameof(WorkflowHeadline));
         OnPropertyChanged(nameof(WorkflowDetail));
+        OnPropertyChanged(nameof(ImportBlockReason));
+        OnPropertyChanged(nameof(HasImportBlockReason));
     }
 
     private void RaisePendingState()

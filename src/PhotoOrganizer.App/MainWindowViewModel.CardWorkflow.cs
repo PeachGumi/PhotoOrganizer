@@ -120,6 +120,10 @@ public sealed partial class MainWindowViewModel
             OnPropertyChanged(nameof(ShowMediaSummary));
             SelectedSdPath = result.Session!.CardRoot;
             SelectedSdContextPath = result.Session.CardRoot;
+            // A scanned card is real, inserted media: it wins the source selection.
+            // Publishing only happens while no import runs, so this never changes
+            // the source underneath an active workflow.
+            ApplyImportSource(camera: false);
             RemoveQueuedCard(result.Session.CardRoot);
             UpdateCounts(result.Session.Files);
             RefreshLightweightInputValidation();

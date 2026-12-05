@@ -30,8 +30,16 @@ public sealed partial class MainWindowViewModel
     public string CameraStatusText
     {
         get => _cameraStatusText;
-        private set => SetField(ref _cameraStatusText, value);
+        private set
+        {
+            if (SetField(ref _cameraStatusText, value)) OnPropertyChanged(nameof(CameraCardStatusText));
+        }
     }
+
+    /// <summary>Status inside the camera source card, whose title already says カメラ.</summary>
+    public string CameraCardStatusText => CameraStatusText.StartsWith("カメラ: ", StringComparison.Ordinal)
+        ? CameraStatusText["カメラ: ".Length..]
+        : CameraStatusText;
 
     public string CameraDetailText
     {
@@ -82,8 +90,8 @@ public sealed partial class MainWindowViewModel
         HandleCameraDisconnectedAsync(deviceId).GetAwaiter().GetResult();
 
     // Connecting a camera never starts an import on its own: the camera auto-import
-    // feature was removed. The connection only enables the「カメラから取り込む」button;
-    // the import starts when the user presses it.
+    // feature was removed. The connection only enables importing from the camera
+    // source; the import starts when the user presses the shared start button.
     private void HandleCameraConnected(CameraDeviceInfo info)
     {
         if (_disposed) return;
@@ -92,6 +100,12 @@ public sealed partial class MainWindowViewModel
         _connectedCameras.Add(info);
         UpdateCameraConnectionText();
         AppendLog($"カメラ接続: {info.Name} (シリアル: {info.Serial ?? "不明"})");
+        // A freshly connected camera is the most likely intent when no SD card is
+        // in play. Never steal the source from an active card or a busy workflow.
+        if (!HasSelectedSd && !IsBusy)
+        {
+            ApplyImportSource(camera: true);
+        }
         RaiseCameraCommandState();
     }
 
@@ -161,6 +175,18 @@ public sealed partial class MainWindowViewModel
     {
         OnPropertyChanged(nameof(HasConnectedCameras));
         OnPropertyChanged(nameof(CanImportFromCamera));
+    }
+
+    /// <summary>The single「取り込み開始」button: runs the import for the selected source.</summary>
+    public async Task StartSelectedImportAsync()
+    {
+        if (IsCameraImportSource)
+        {
+            await StartCameraImportAsync().ConfigureAwait(true);
+            return;
+        }
+
+        await StartImportAsync().ConfigureAwait(true);
     }
 
     /// <summary>Manual entry point behind the「カメラから取り込む」button.</summary>
