@@ -24,8 +24,8 @@ PhotoOrganizer.Core
 Platform services
   - Windows storage/card detection and identity
   - macOS storage/card detection and identity
-  - login/startup integration
-  - native lifecycle hooks
+  - one-time cleanup of legacy login/startup registrations (retired feature)
+  - native lifecycle hooks (foreground app; no resident mode)
   - signing/package integration
 ```
 

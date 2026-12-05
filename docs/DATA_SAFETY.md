@@ -54,11 +54,16 @@ For every new source file:
 
 Independent copy transactions may run with a small bounded concurrency. Every file still follows the complete ordered transaction above, uses its own random temporary path, and receives an independent no-clobber finalization and durability proof. Import completion, failure, and cancellation must all wait for every started copy transaction and its cleanup to finish.
 
-Durable commit is platform-specific and fail-closed:
+Durable commit is platform-specific and fail-closed, with exactly two proven levels:
 
-- on macOS, the finalized file must receive `F_FULLFSYNC`, and the parent directory entry created by the no-clobber move must be synchronized;
-- on Windows, the final no-replace move must use `MOVEFILE_WRITE_THROUGH`, and the finalized file handle must be flushed after final metadata changes;
-- if durable commit cannot be established, the copy result is failed and SD reuse remains blocked even when the destination bytes currently hash correctly.
+- `FullSync` — the strongest level. On macOS, the parent directory entry created by the no-clobber move must be synchronized and the finalized file must receive `F_FULLFSYNC`. On Windows, the final no-replace move must use `MOVEFILE_WRITE_THROUGH` and the finalized file handle must be flushed after final metadata changes.
+- `FlushOnly` — a documented weaker level that applies only when the destination filesystem cannot implement a full media sync at all (network mounts such as SMB/NFS answer `ENOTSUP`/`EOPNOTSUPP` for `F_FULLFSYNC`, and on macOS 27 smbfs may reject it with `EACCES` even on a write descriptor). Every buffered byte is still handed to the storage stack with `fsync`, which is the strongest commitment such a filesystem can make.
+
+Rules for both levels:
+
+- if even the applicable durability operation fails, the copy result is failed and SD reuse remains blocked even when the destination bytes currently hash correctly;
+- a `FlushOnly` result never claims a media flush that did not happen: the weaker level must travel with the verification result, the final green detail text and the processing log must state that the destination is `F_FULLFSYNC`-incapable, and the user-facing text must explain that device-level write completion depends on the destination storage (e.g. the NAS) itself;
+- reuse approval at the weaker level is still conditioned on every other requirement in this contract (complete rescans, fresh post-durability SHA-256, storage-identity rechecks) passing unchanged.
 
 Only app-created never-finalized `.partial-*` files may be automatically deleted by copy cleanup. Existing library files and finalized copies must never be deleted as part of collision handling or error recovery. In particular, if durability fails after the temporary file has become a finalized destination file, that finalized file is retained for a later safe retry or verification attempt.
 
