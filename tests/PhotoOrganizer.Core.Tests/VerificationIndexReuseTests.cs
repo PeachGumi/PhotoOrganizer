@@ -123,6 +123,91 @@ public sealed class VerificationIndexReuseTests
         Assert.IsTrue(result.Errors.Count > 0, "A missing destination root must surface as an error.");
     }
 
+    // Fail-closed for lookup-time index entries: a file present when the lookup
+    // scanned the library but deleted before verification must not verify. The
+    // stale index entry is only a candidate; the real read decides.
+    [TestMethod]
+    public async Task IndexedFileDeletedBeforeVerificationFailsClosed()
+    {
+        using var temp = new TempDirectory();
+        var source = temp.WriteSource("photo.jpg", "same-payload");
+        var existing = temp.WriteDestination("archive.jpg", "same-payload");
+
+        var baseIndex = BuildIndex(temp.Destination);
+        File.Delete(existing);
+
+        var result = await new FormatSafetyVerifier(new MediaClassifier(), durability: new PassthroughDurabilityService())
+            .VerifyAsync([source], temp.Destination, CancellationToken.None, baseIndex, []);
+
+        Assert.IsFalse(result.IsSafe);
+        Assert.AreEqual(0, result.Verified);
+    }
+
+    // Fail-closed for lookup-time index entries: same-size replacement bytes are
+    // detected because matching always re-reads the destination by SHA-256.
+    [TestMethod]
+    public async Task IndexedFileReplacedBeforeVerificationFailsClosed()
+    {
+        using var temp = new TempDirectory();
+        var source = temp.WriteSource("photo.jpg", "same-payload");
+        var existing = temp.WriteDestination("archive.jpg", "same-payload");
+
+        var baseIndex = BuildIndex(temp.Destination);
+        File.WriteAllText(existing, "DIFFERENT!!"); // same length, different bytes
+
+        var result = await new FormatSafetyVerifier(new MediaClassifier(), durability: new PassthroughDurabilityService())
+            .VerifyAsync([source], temp.Destination, CancellationToken.None, baseIndex, []);
+
+        Assert.IsFalse(result.IsSafe);
+        Assert.AreEqual(0, result.Verified);
+    }
+
+    // Structural pin: the memoized validation cache may only serve the pre-hash
+    // candidate validation. The post-hash / post-durability re-validations must
+    // keep calling PathSafety directly, after the memoized call site.
+    [TestMethod]
+    public void ProductionCode_MemoizesOnlyPreHashCandidateValidation()
+    {
+        var root = FindRepositoryRoot();
+        var library = File.ReadAllText(Path.Combine(root, "src", "PhotoOrganizer.Core", "DestinationLibrary.cs"));
+        var verifier = File.ReadAllText(Path.Combine(root, "src", "PhotoOrganizer.Core", "FormatSafetyVerifier.cs"));
+
+        foreach (var (name, code) in new[] { ("DestinationLibrary", library), ("FormatSafetyVerifier", verifier) })
+        {
+            var memoizedCount = code.Split("validationCache.Validate(candidate)", StringSplitOptions.None).Length - 1;
+            Assert.AreEqual(1, memoizedCount, $"{name} must memoize the candidate validation at exactly one site.");
+        }
+
+        var libraryMemoized = library.IndexOf("validationCache.Validate(candidate)", StringComparison.Ordinal);
+        var libraryRevalidation = library.IndexOf("destination path changed during hashing", StringComparison.Ordinal);
+        Assert.IsTrue(libraryMemoized >= 0 && libraryRevalidation > libraryMemoized,
+            "The lookup post-hash re-validation must remain after the memoized pre-validation.");
+        StringAssert.Contains(library, "PathSafety.TryValidateDirectFilesystemPath(candidate, out candidatePathError)");
+
+        var verifierMemoized = verifier.IndexOf("validationCache.Validate(candidate)", StringComparison.Ordinal);
+        var verifierRevalidation = verifier.IndexOf("destination path changed during durable verification", StringComparison.Ordinal);
+        Assert.IsTrue(verifierMemoized >= 0 && verifierRevalidation > verifierMemoized,
+            "The verifier post-durability re-validation must remain after the memoized pre-validation.");
+        StringAssert.Contains(verifier, "PathSafety.TryValidateDirectFilesystemPath(candidate, out candidatePathError)");
+    }
+
+    private static string FindRepositoryRoot()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "PhotoOrganizer.slnx")))
+            {
+                return directory.FullName;
+            }
+
+            directory = directory.Parent;
+        }
+
+        Assert.Fail("Could not locate repository root containing PhotoOrganizer.slnx.");
+        throw new InvalidOperationException("Unreachable after Assert.Fail.");
+    }
+
     private static DestinationFileIndex BuildIndex(string destinationRoot) =>
         DestinationFileIndexer.Build(destinationRoot, null, requireExistingRoot: true, CancellationToken.None);
 
