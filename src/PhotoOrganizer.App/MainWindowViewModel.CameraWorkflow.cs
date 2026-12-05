@@ -30,8 +30,16 @@ public sealed partial class MainWindowViewModel
     public string CameraStatusText
     {
         get => _cameraStatusText;
-        private set => SetField(ref _cameraStatusText, value);
+        private set
+        {
+            if (SetField(ref _cameraStatusText, value)) OnPropertyChanged(nameof(CameraCardStatusText));
+        }
     }
+
+    /// <summary>Status inside the camera source card, whose title already says カメラ.</summary>
+    public string CameraCardStatusText => CameraStatusText.StartsWith("カメラ: ", StringComparison.Ordinal)
+        ? CameraStatusText["カメラ: ".Length..]
+        : CameraStatusText;
 
     public string CameraDetailText
     {
