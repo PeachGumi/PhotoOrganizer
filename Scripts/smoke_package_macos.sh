@@ -139,6 +139,32 @@ PLIST
     exit 1
   }
 
+  # 同梱 Mach-O すべての arch を照合する。実行ビットを持つ非 Mach-O (Avalonia の
+  # マネージド .dll 等) は lipo が非 0 を返すので対象外としてスキップする。
+  # apphost だけでなく dylib / camera-helper も含めて調べないと、ホスト
+  # アーキテクチャフォールバックによる arch 混在を検出できない。
+  case "$arch" in
+    arm64) expected_arch="arm64" ;;
+    x64)   expected_arch="x86_64" ;;
+  esac
+  while IFS= read -r -d '' macho; do
+    arch_info="$(lipo -info "$macho" 2>/dev/null)" || continue
+    if [[ "$arch_info" != *"$expected_arch"* ]]; then
+      echo "Unexpected architecture in $macho: $arch_info (expected $expected_arch)" >&2
+      exit 1
+    fi
+  done < <(find "$macos" -type f -perm +111 -print0)
+
+  # アドホック署名に hardened runtime フラグがあると libhostfxr.dylib が読めず
+  # 起動不能になる (実例あり)。公式署名ビルドでは hardened runtime が必須なので
+  # アドホック署名の場合に限って検査する。
+  signature_line="$(codesign -dv "$macos/PhotoOrganizer" 2>&1 | grep '^Signature=' || true)"
+  flags_line="$(codesign -dv "$macos/PhotoOrganizer" 2>&1 | grep '^CodeDirectory' | grep -o 'flags=0x[0-9a-f]*([^)]*)' || true)"
+  if [[ "$signature_line" == *adhoc* && "$flags_line" == *runtime* ]]; then
+    echo "Ad-hoc signed binary has hardened runtime flag ($flags_line): libhostfxr will fail to load" >&2
+    exit 1
+  fi
+
   rm -rf "$dmg_stage"
   mkdir -p "$dmg_stage"
   ditto "$app" "$dmg_stage/Photo Organizer.app"
