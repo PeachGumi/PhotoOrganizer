@@ -546,6 +546,8 @@ main の同一コミット
 
 開発には **.NET 10 SDK** が必要です。
 
+macOS ではカメラ取り込み用ヘルパー (Swift) も一緒にビルドするため、**Xcode Command Line Tools** も必要です (`xcode-select --install` でインストールできます)。
+
 ```bash
 git clone https://github.com/PeachGumi/PhotoOrganizer.git
 cd PhotoOrganizer

@@ -88,11 +88,9 @@ The production release workflow is all-or-nothing: unsigned or one-platform-only
 
 ## Phase 6 — migration acceptance and legacy retirement
 
-Owner-directed exception (2026-09-01): because this is a personal-use product,
-the owner accepted archiving both legacy repositories before full Windows
-production acceptance. Windows issues will be handled in this unified
-repository as encountered. The legacy histories and `legacy-final` tags were
-preserved on GitHub, Forgejo, and local bundles.
+The legacy repositories were archived before full Windows production
+acceptance. Windows issues are handled in this unified repository as
+encountered. The legacy histories and `legacy-final` tags are preserved.
 
 Before marking the legacy repositories read-only:
 
