@@ -3,6 +3,12 @@ using PhotoOrganizer.App;
 
 namespace PhotoOrganizer.App.Tests;
 
+/// <summary>
+/// The camera auto-import settings (CameraAutoImport / CameraEventName) were removed
+/// together with the feature. These tests pin the migration contract: settings files
+/// written by versions that still had those keys must keep loading without being
+/// quarantined as corrupt.
+/// </summary>
 [TestClass]
 public sealed class CameraPreferencesTests : IDisposable
 {
@@ -22,9 +28,32 @@ public sealed class CameraPreferencesTests : IDisposable
     private string SettingsPath => Path.Combine(_directory, "settings.json");
 
     [TestMethod]
-    public void LegacySettingsWithoutCameraFields_LoadsDefaults()
+    public void LegacySettingsWithRemovedCameraKeys_LoadsWithoutCorruption()
     {
-        // A settings file written before camera support has no camera fields at all.
+        // A settings file written when the camera auto-import feature still existed.
+        File.WriteAllText(SettingsPath, """
+        {
+          "DestinationPath": "/photos/library",
+          "RawExtensions": [".arw"],
+          "CameraAutoImport": true,
+          "CameraEventName": "GRスナップ"
+        }
+        """);
+
+        var store = new AppPreferencesStore(SettingsPath);
+        var loaded = store.Load(out var corruptionWarning);
+
+        Assert.IsNull(corruptionWarning,
+            "Removed keys must be ignored, not treated as corruption (no .corrupt quarantine).");
+        Assert.AreEqual("/photos/library", loaded.DestinationPath);
+        CollectionAssert.AreEqual(new[] { ".arw" }, loaded.RawExtensions);
+        Assert.IsTrue(File.Exists(SettingsPath), "The original file must stay in place.");
+        Assert.AreEqual(0, Directory.GetFiles(_directory, "settings.json.corrupt-*").Length);
+    }
+
+    [TestMethod]
+    public void LegacySettingsWithoutCameraFields_Loads()
+    {
         File.WriteAllText(SettingsPath, """
         {
           "DestinationPath": "/photos/library",
@@ -33,50 +62,31 @@ public sealed class CameraPreferencesTests : IDisposable
         """);
 
         var store = new AppPreferencesStore(SettingsPath);
-        var loaded = store.Load(out _);
+        var loaded = store.Load(out var corruptionWarning);
 
+        Assert.IsNull(corruptionWarning);
         Assert.AreEqual("/photos/library", loaded.DestinationPath);
-        Assert.IsTrue(loaded.EffectiveCameraAutoImport, "Auto camera import must default to true.");
-        Assert.AreEqual("カメラ取り込み", loaded.EffectiveCameraEventName);
     }
 
     [TestMethod]
     public void MissingSettingsFile_LoadsDefaults()
     {
         var store = new AppPreferencesStore(SettingsPath);
-        var loaded = store.Load(out _);
-        Assert.IsTrue(loaded.EffectiveCameraAutoImport);
-        Assert.AreEqual("カメラ取り込み", loaded.EffectiveCameraEventName);
+        var loaded = store.Load(out var corruptionWarning);
+        Assert.IsNull(corruptionWarning);
+        Assert.AreEqual(AppPreferences.Default.DestinationPath, loaded.DestinationPath);
     }
 
     [TestMethod]
-    public void CameraSettings_RoundTrip()
+    public void Preferences_RoundTrip()
     {
         var store = new AppPreferencesStore(SettingsPath);
-        var preferences = new AppPreferences(
-            "/photos/library",
-            [".arw"],
-            CameraAutoImport: false,
-            CameraEventName: "GRスナップ");
+        var preferences = new AppPreferences("/photos/library", [".arw", ".dng"]);
         Assert.IsTrue(store.Save(preferences, out var error), error);
 
-        var loaded = store.Load(out _);
-        Assert.IsFalse(loaded.EffectiveCameraAutoImport);
-        Assert.AreEqual("GRスナップ", loaded.EffectiveCameraEventName);
-    }
-
-    [TestMethod]
-    public void BlankCameraEventName_FallsBackToDefault()
-    {
-        var preferences = new AppPreferences("/x", [".arw"], CameraAutoImport: true, CameraEventName: "  ");
-        Assert.AreEqual("カメラ取り込み", preferences.EffectiveCameraEventName);
-    }
-
-    [TestMethod]
-    public void NullCameraEventName_FallsBackToDefault()
-    {
-        var preferences = new AppPreferences("/x", [".arw"]);
-        Assert.AreEqual("カメラ取り込み", preferences.EffectiveCameraEventName);
-        Assert.IsTrue(preferences.EffectiveCameraAutoImport);
+        var loaded = store.Load(out var corruptionWarning);
+        Assert.IsNull(corruptionWarning);
+        Assert.AreEqual("/photos/library", loaded.DestinationPath);
+        CollectionAssert.AreEqual(new[] { ".arw", ".dng" }, loaded.RawExtensions);
     }
 }

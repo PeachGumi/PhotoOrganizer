@@ -88,9 +88,7 @@ public sealed class CameraWorkflowTests
             Directory.CreateDirectory(DestinationPath);
             Preferences = new TestPreferencesStore(new AppPreferences(
                 DestinationPath,
-                [".arw"],
-                CameraAutoImport: true,
-                CameraEventName: "カメラ取り込み"));
+                [".arw"]));
         }
 
         public string Root { get; }
@@ -99,6 +97,7 @@ public sealed class CameraWorkflowTests
         public FakeCameraDeviceService Service { get; } = new();
         public CameraStagingStore StagingStore { get; private set; } = null!;
         public StorageSessionTracker Sessions { get; private set; } = null!;
+        internal FakeVolumeProvider VolumeProvider { get; private set; } = null!;
 
         public string StagingRootPath { get; private set; } = string.Empty;
 
@@ -117,6 +116,7 @@ public sealed class CameraWorkflowTests
             // Staging and destination share one volume, as with the real internal-SSD
             // staging folder and a local destination library.
             var provider = new FakeVolumeProvider(Root);
+            VolumeProvider = provider;
             Sessions = new StorageSessionTracker(provider);
             var roots = new CameraCardRootResolver(provider);
             return new MainWindowViewModel(
@@ -153,7 +153,7 @@ public sealed class CameraWorkflowTests
                 throw new NotSupportedException();
         }
 
-        private sealed class FakeVolumeProvider : IStorageVolumeProvider
+        internal sealed class FakeVolumeProvider : IStorageVolumeProvider
         {
             private readonly string _destinationRoot;
 
@@ -162,12 +162,24 @@ public sealed class CameraWorkflowTests
                 _destinationRoot = PathSafety.Normalize(destinationRoot);
             }
 
+            /// <summary>Thread ids of every GetMountedVolumes call, for the UI-thread offload probe.</summary>
+            public List<int> GetMountedVolumesThreadIds { get; } = [];
+            private readonly object _threadIdLock = new();
+
+            public int[] SnapshotThreadIds()
+            {
+                lock (_threadIdLock) return GetMountedVolumesThreadIds.ToArray();
+            }
+
             public StringComparison PathComparison => OperatingSystem.IsWindows()
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
 
-            public IReadOnlyList<MountedVolumeInfo> GetMountedVolumes() =>
-                [new MountedVolumeInfo(_destinationRoot, "test-volume", true, false, "test-device")];
+            public IReadOnlyList<MountedVolumeInfo> GetMountedVolumes()
+            {
+                lock (_threadIdLock) GetMountedVolumesThreadIds.Add(Environment.CurrentManagedThreadId);
+                return [new MountedVolumeInfo(_destinationRoot, "test-volume", true, false, "test-device")];
+            }
 
             public MountedVolumeInfo? ResolveVolumeForPath(string path)
             {
@@ -191,18 +203,77 @@ public sealed class CameraWorkflowTests
         return condition();
     }
 
+    /// <summary>Connects a camera and confirms nothing started, then starts the manual import.</summary>
+    private static async Task ConnectAndStartManually(
+        MainWindowViewModel viewModel,
+        FakeCameraDeviceService service,
+        CameraDeviceInfo? device = null)
+    {
+        var catalogCallsBefore = service.CatalogCalls;
+        viewModel.InvokeHandleCameraConnected(device ?? CameraEnvironment.Device());
+        Assert.AreEqual(catalogCallsBefore, service.CatalogCalls,
+            "Connecting a camera must never start an import by itself.");
+        await viewModel.StartCameraImportAsync();
+    }
+
     [TestMethod]
-    public async Task AutoImportDisabled_ConnectDoesNotImport()
+    public async Task Connect_NeverStartsImport()
     {
         using var environment = CameraEnvironment.Create();
-        environment.Preferences.Save(environment.Preferences.Preferences with { CameraAutoImport = false }, out _);
         using var viewModel = environment.CreateViewModel();
         environment.Service.SetCatalog([CameraEnvironment.Item("it-1", "IMG_0001.JPG", 64)]);
+        viewModel.EventName = "テスト撮影";
 
         viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
         await Task.Delay(400);
 
-        Assert.AreEqual(0, environment.Service.CatalogCalls, "Auto-import must not start when the preference is off.");
+        Assert.AreEqual(0, environment.Service.CatalogCalls,
+            "Connecting a camera must never fetch the catalog on its own; import is manual-only.");
+        Assert.AreEqual(0, environment.Service.DownloadCalls);
+        StringAssert.Contains(viewModel.CameraStatusText, "接続中");
+        StringAssert.Contains(viewModel.CameraStatusText, "FAKE GR");
+        Assert.IsTrue(viewModel.CanImportFromCamera,
+            "The manual「カメラから取り込む」button must be enabled once a camera is connected.");
+    }
+
+    [TestMethod]
+    public async Task ManualImport_EmptyEventName_DoesNotStartAndPrompts()
+    {
+        using var environment = CameraEnvironment.Create();
+        using var viewModel = environment.CreateViewModel();
+        environment.Service.SetCatalog([CameraEnvironment.Item("it-1", "IMG_0001.JPG", 64)]);
+
+        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        await viewModel.StartCameraImportAsync();
+        await Task.Delay(300);
+
+        Assert.AreEqual(0, environment.Service.CatalogCalls,
+            "Camera import must not start when the event name is empty, same as the SD card path.");
+        Assert.AreEqual(0, environment.Service.DownloadCalls);
+        Assert.IsFalse(viewModel.IsBusy);
+        StringAssert.Contains(viewModel.CameraDetailText, "イベント名を入力してください");
+        StringAssert.Contains(viewModel.LogText, "イベント名を入力してください");
+
+        // Entering a name unblocks the very same button press.
+        viewModel.EventName = "テスト撮影";
+        await viewModel.StartCameraImportAsync();
+        Assert.IsTrue(await WaitForAsync(() => environment.Service.CatalogCalls >= 1),
+            "The manual import must fetch the catalog once an event name is set.");
+    }
+
+    [TestMethod]
+    public async Task ManualImport_WhitespaceEventName_DoesNotStart()
+    {
+        using var environment = CameraEnvironment.Create();
+        using var viewModel = environment.CreateViewModel();
+        environment.Service.SetCatalog([CameraEnvironment.Item("it-1", "IMG_0001.JPG", 64)]);
+        viewModel.EventName = "   ";
+
+        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        await viewModel.StartCameraImportAsync();
+        await Task.Delay(300);
+
+        Assert.AreEqual(0, environment.Service.CatalogCalls);
         Assert.AreEqual(0, environment.Service.DownloadCalls);
     }
 
@@ -210,7 +281,6 @@ public sealed class CameraWorkflowTests
     public void ManualImport_CanImportFromCameraRequiresConnectionAndDestination()
     {
         using var environment = CameraEnvironment.Create();
-        environment.Preferences.Save(environment.Preferences.Preferences with { CameraAutoImport = false }, out _);
         using var viewModel = environment.CreateViewModel();
 
         Assert.IsFalse(viewModel.CanImportFromCamera, "No camera connected yet.");
@@ -223,7 +293,6 @@ public sealed class CameraWorkflowTests
     public void StatusText_ReflectsConnectionState()
     {
         using var environment = CameraEnvironment.Create();
-        environment.Preferences.Save(environment.Preferences.Preferences with { CameraAutoImport = false }, out _);
         using var viewModel = environment.CreateViewModel();
 
         StringAssert.Contains(viewModel.CameraStatusText, "未接続");
@@ -234,12 +303,12 @@ public sealed class CameraWorkflowTests
     }
 
     [TestMethod]
-    public async Task AutoImportDisabled_ButManualImportStarts()
+    public async Task ManualImport_StartsWhenButtonPressed()
     {
         using var environment = CameraEnvironment.Create();
-        environment.Preferences.Save(environment.Preferences.Preferences with { CameraAutoImport = false }, out _);
         using var viewModel = environment.CreateViewModel();
         environment.Service.SetCatalog([CameraEnvironment.Item("it-1", "IMG_0001.JPG", 64)]);
+        viewModel.EventName = "テスト撮影";
 
         viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
         await Task.Delay(300);
@@ -248,72 +317,21 @@ public sealed class CameraWorkflowTests
         var manual = viewModel.StartCameraImportAsync();
         await Task.WhenAny(manual, Task.Delay(10000));
         Assert.IsTrue(environment.Service.CatalogCalls >= 1, "Manual import must fetch the catalog.");
-        // The Core planner stub aborts the run after the catalog; that part is covered
-        // by the end-to-end tests once Core lands. Downloads must not have started before planning.
     }
 
     [TestMethod]
-    public async Task AutoImport_ConnectTriggersCatalogFetch()
-    {
-        using var environment = CameraEnvironment.Create();
-        using var viewModel = environment.CreateViewModel();
-        environment.Service.SetCatalog([CameraEnvironment.Item("it-1", "IMG_0001.JPG", 64)]);
-
-        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
-        Assert.IsTrue(await WaitForAsync(() => environment.Service.CatalogCalls >= 1), "Auto import never fetched the catalog.");
-    }
-
-    [TestMethod]
-    public async Task HelperRediscovery_WaitsForManualImportInsteadOfStartingAutomatically() => await RunCoreDependentTest(async environment =>
-    {
-        using var viewModel = environment.CreateViewModel();
-        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device() with { SuppressAutomaticImport = true });
-        Assert.IsTrue(await WaitForAsync(() => viewModel.CameraDetailText.Contains("カメラから取り込む") || environment.Service.CatalogCalls > 0));
-        Assert.AreEqual(0, environment.Service.CatalogCalls, "Rediscovery must not start an automatic import.");
-        StringAssert.Contains(viewModel.CameraDetailText, "カメラから取り込む");
-    });
-
-    [TestMethod]
-    public async Task BusyCameraImport_DefersSecondCameraUntilFinished() => await RunCoreDependentTest(async environment =>
-    {
-        using var viewModel = environment.CreateViewModel();
-        environment.Service.SetCatalog([CameraEnvironment.Item("it-1", "IMG_0001.JPG", 64)]);
-        var releaseDownload = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        environment.Service.OnDownloadAsync = async (item, ct) =>
-        {
-            await releaseDownload.Task.WaitAsync(TimeSpan.FromSeconds(20));
-        };
-
-        // Connect the first camera on a worker: the invoke is synchronous and would
-        // otherwise block the test thread inside the gated download.
-        var firstConnect = Task.Run(() => viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device()));
-        Assert.IsTrue(await WaitForAsync(() => environment.Service.DownloadCalls >= 1), "First download never started.");
-        Assert.IsTrue(viewModel.IsBusy);
-
-        // The second camera connects while busy; its auto import must queue, not start.
-        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device("dev-2", "SN-2"));
-        Assert.AreEqual(1, environment.Service.CatalogCalls, "A busy pipeline must not start a second catalog fetch.");
-
-        // Releasing the first transfer completes its import and drains the queue.
-        releaseDownload.TrySetResult();
-        await firstConnect.WaitAsync(TimeSpan.FromSeconds(20));
-        Assert.IsTrue(
-            await WaitForAsync(() => environment.Service.CatalogCalls >= 2, 15000),
-            "The queued camera import did not start after busy was released.");
-    });
-
-    [TestMethod]
-    public async Task CameraImport_AutoFlow_EndToEnd() => await RunCoreDependentTest(async environment =>
+    public async Task CameraImport_ManualFlow_EndToEnd() => await RunCoreDependentTest(async environment =>
     {
         using var viewModel = environment.CreateViewModel();
         environment.Service.SetCatalog([
             CameraEnvironment.Item("it-1", "IMG_0001.JPG", 64),
             CameraEnvironment.Item("it-2", "IMG_0002.JPG", 96)
         ]);
+        viewModel.EventName = "テスト撮影";
 
-        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        await ConnectAndStartManually(viewModel, environment.Service);
         Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.CatalogCalls >= 1 && environment.Service.DownloadCalls >= 2, 20000),
-            "Auto import did not finish transferring both items.");
+            "Manual import did not finish transferring both items.");
         await WaitForAsync(() => !viewModel.IsBusy);
 
         // Destination contains the imported bytes (inside date/event folders).
@@ -337,8 +355,9 @@ public sealed class CameraWorkflowTests
         // the library's SHA-256 dedup alone must prevent destination duplicates.
         using var viewModel = environment.CreateViewModel();
         environment.Service.SetCatalog([CameraEnvironment.Item("it-1", "IMG_0001.JPG", 64)]);
+        viewModel.EventName = "テスト撮影";
 
-        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        await ConnectAndStartManually(viewModel, environment.Service);
         Assert.IsTrue(await WaitForAsync(() => environment.Service.DownloadCalls >= 1 && !viewModel.IsBusy, 20000));
         await WaitForAsync(() => !viewModel.IsBusy);
 
@@ -346,6 +365,7 @@ public sealed class CameraWorkflowTests
         await Task.Delay(200);
         var downloadsBefore = environment.Service.DownloadCalls;
         viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        await viewModel.StartCameraImportAsync();
         Assert.IsTrue(await WaitForAsync(() => environment.Service.DownloadCalls > downloadsBefore && !viewModel.IsBusy, 20000),
             "Reconnect must transfer again: ledger-based permanent skipping no longer exists.");
         await WaitForAsync(() => !viewModel.IsBusy);
@@ -367,6 +387,7 @@ public sealed class CameraWorkflowTests
             CameraEnvironment.Item("it-2", "IMG_0002.JPG", 96)
         };
         environment.Service.SetCatalog(items);
+        viewModel.EventName = "テスト撮影";
         var downloadsStarted = 0;
         environment.Service.OnDownloadAsync = (item, ct) =>
         {
@@ -378,7 +399,7 @@ public sealed class CameraWorkflowTests
             return Task.CompletedTask;
         };
 
-        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        await ConnectAndStartManually(viewModel, environment.Service);
         Assert.IsTrue(await WaitForAsync(() => downloadsStarted >= 1, 10000));
         await WaitForAsync(() => !viewModel.IsBusy, 10000);
 
@@ -401,6 +422,7 @@ public sealed class CameraWorkflowTests
             CameraEnvironment.Item("it-2", "IMG_0002.JPG", 96)
         };
         environment.Service.SetCatalog(items);
+        viewModel.EventName = "テスト撮影";
 
         var firstRun = true;
         environment.Service.OnDownloadAsync = (item, ct) =>
@@ -412,7 +434,7 @@ public sealed class CameraWorkflowTests
             return Task.CompletedTask;
         };
 
-        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        await ConnectAndStartManually(viewModel, environment.Service);
         Assert.IsTrue(await WaitForAsync(() => environment.Service.DownloadedItemIds.Contains("it-2") && !viewModel.IsBusy, 15000));
         await WaitForAsync(() => !viewModel.IsBusy);
         Assert.AreEqual(0, Directory.EnumerateFiles(environment.DestinationPath, "*", SearchOption.AllDirectories).Count(),
@@ -426,6 +448,7 @@ public sealed class CameraWorkflowTests
         await Task.Delay(150);
         environment.Service.DownloadedItemIds.Clear();
         viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        await viewModel.StartCameraImportAsync();
         Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadedItemIds.Count >= 2, 20000),
             "Both items must be transferred again; staging leftovers are never reused." + viewModel.LogText);
         await WaitForAsync(() => !viewModel.IsBusy);
@@ -447,8 +470,9 @@ public sealed class CameraWorkflowTests
         var item = CameraEnvironment.Item("it-1", "IMG_0001.JPG", 64);
         environment.Service.SetCatalog([item]);
         environment.Service.TruncateBytes = 8;
+        viewModel.EventName = "テスト撮影";
 
-        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        await ConnectAndStartManually(viewModel, environment.Service);
         await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadCalls >= 1, 15000);
         await WaitForAsync(() => !viewModel.IsBusy);
 
@@ -461,8 +485,9 @@ public sealed class CameraWorkflowTests
     {
         using var viewModel = environment.CreateViewModel();
         environment.Service.SetCatalog([CameraEnvironment.Item("it-1", "IMG_0001.JPG", 64)]);
+        viewModel.EventName = "テスト撮影";
 
-        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        await ConnectAndStartManually(viewModel, environment.Service);
         Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadCalls >= 1, 20000));
         await WaitForAsync(() => !viewModel.IsBusy);
 
@@ -472,6 +497,7 @@ public sealed class CameraWorkflowTests
         await Task.Delay(150);
         environment.Service.SetCatalog([CameraEnvironment.Item("it-9", "IMG_0001.JPG", 128)]);
         viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        await viewModel.StartCameraImportAsync();
         await WaitForAsync(() => !viewModel.IsBusy, 15000);
 
         var matches = Directory.EnumerateFiles(environment.DestinationPath, "IMG_0001*.JPG", SearchOption.AllDirectories).ToArray();
@@ -487,8 +513,9 @@ public sealed class CameraWorkflowTests
             CameraEnvironment.Item("it-x", "notes.txt", 12),
             CameraEnvironment.Item("it-y", "clip.xmp", 12)
         ]);
+        viewModel.EventName = "テスト撮影";
 
-        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        await ConnectAndStartManually(viewModel, environment.Service);
         Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.CatalogCalls >= 1, 15000));
         await WaitForAsync(() => !viewModel.IsBusy);
 
@@ -505,12 +532,13 @@ public sealed class CameraWorkflowTests
             CameraEnvironment.Item("it-2", "IMG_0002.JPG", 64),
             CameraEnvironment.Item("it-3", "IMG_0003.JPG", 64)
         ]);
+        viewModel.EventName = "テスト撮影";
 
         // Run 1: it-3 fails, so it-1/it-2 remain as residue in their batch root.
         var failThird = true;
         environment.Service.OnDownloadAsync = (item, ct) =>
             failThird && item.ItemId == "it-3" ? throw new IOException("simulated transfer failure") : Task.CompletedTask;
-        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        await ConnectAndStartManually(viewModel, environment.Service);
         Assert.IsTrue(await WaitForAsync(() => environment.Service.DownloadedItemIds.Contains("it-3") && !viewModel.IsBusy, 15000));
 
         var residueFiles = Directory.EnumerateFiles(environment.StagingRootPath, "*", SearchOption.AllDirectories).ToArray();
@@ -524,6 +552,7 @@ public sealed class CameraWorkflowTests
         await Task.Delay(150);
         environment.Service.DownloadedItemIds.Clear();
         viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        await viewModel.StartCameraImportAsync();
         Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadedItemIds.Count >= 3, 20000),
             "All three items must be transferred again; residue is never reused." + viewModel.LogText);
         await WaitForAsync(() => !viewModel.IsBusy);
@@ -551,8 +580,9 @@ public sealed class CameraWorkflowTests
         // restore happened because the transfer always stamps "now".
         using var viewModel = environment.CreateViewModel();
         environment.Service.SetCatalog([CameraEnvironment.Item("it-1", "R0000001.MOV", 64)]);
+        viewModel.EventName = "テスト撮影";
 
-        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        await ConnectAndStartManually(viewModel, environment.Service);
         Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadCalls >= 1, 20000));
         await WaitForAsync(() => !viewModel.IsBusy);
 
@@ -570,8 +600,9 @@ public sealed class CameraWorkflowTests
             CameraEnvironment.Item("it-x", "notes.txt", 12),
             CameraEnvironment.Item("it-y", "clip.xmp", 12)
         ]);
+        viewModel.EventName = "テスト撮影";
 
-        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        await ConnectAndStartManually(viewModel, environment.Service);
         Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.CatalogCalls >= 1, 15000));
         await WaitForAsync(() => !viewModel.IsBusy);
 
@@ -591,8 +622,9 @@ public sealed class CameraWorkflowTests
             CameraEnvironment.Item("it-z", "zero.JPG", 0),
             CameraEnvironment.Item("it-x", "notes.txt", 12)
         ]);
+        viewModel.EventName = "テスト撮影";
 
-        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        await ConnectAndStartManually(viewModel, environment.Service);
         Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadCalls >= 1, 20000));
         await WaitForAsync(() => !viewModel.IsBusy);
 
@@ -604,6 +636,77 @@ public sealed class CameraWorkflowTests
         StringAssert.Contains(viewModel.CameraDetailText, "不正 1 件");
         Assert.IsFalse(viewModel.CameraDetailText.Contains("取り込み済み"));
     });
+
+    [TestMethod]
+    public async Task CameraImport_CoordinatorImportRunsOffTheCallerThread() => await RunCoreDependentTest(async environment =>
+    {
+        // Regression for the live UI freeze: ImportCoordinator.ImportAsync runs a
+        // synchronous destination-library scan (DestinationFileIndexer.Build, minutes on
+        // a NAS, blocking in Task.WaitAll) before its first await. In the real app every
+        // ConfigureAwait(true) continuation of the camera workflow lands back on the UI
+        // thread, so invoking ImportAsync inline ran that scan on the UI thread and froze
+        // the app. The call must be offloaded exactly like the SD card path: no part of
+        // the coordinator import may run on the caller thread. The scan thread is
+        // observable through GetMountedVolumes, which the scan's volume guard invokes
+        // synchronously. A pumping single-threaded synchronization context reproduces the
+        // UI thread's continuation marshalling.
+        using var viewModel = environment.CreateViewModel();
+        environment.Service.SetCatalog([CameraEnvironment.Item("it-1", "IMG_0001.JPG", 64)]);
+        viewModel.EventName = "テスト撮影";
+        var callerThreadId = Environment.CurrentManagedThreadId;
+        var baselineThreadIds = environment.VolumeProvider.SnapshotThreadIds().Length;
+
+        var context = new PumpingSynchronizationContext();
+        var previousContext = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(context);
+        Task importTask;
+        try
+        {
+            viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+            importTask = viewModel.StartCameraImportAsync();
+
+            var deadline = DateTime.Now.AddSeconds(30);
+            while (!importTask.IsCompleted && DateTime.Now < deadline)
+            {
+                context.PumpOne(TimeSpan.FromMilliseconds(250));
+            }
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previousContext);
+        }
+
+        Assert.IsTrue(importTask.IsCompleted,
+            "The import did not finish within the deadline while pumping the caller thread.");
+        await importTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var threadIds = environment.VolumeProvider.SnapshotThreadIds();
+        var importTimeCalls = threadIds.Skip(baselineThreadIds).ToArray();
+        Assert.IsTrue(importTimeCalls.Length > 0,
+            "The coordinator import must consult the volume provider at least once.");
+        Assert.IsFalse(importTimeCalls.Contains(callerThreadId),
+            "ImportCoordinator.ImportAsync (including its minutes-long synchronous destination scan) " +
+            "must run off the StartCameraImportAsync caller thread; the SD path already offloads it with Task.Run.");
+    });
+
+    /// <summary>
+    /// Minimal single-threaded synchronization context that mimics the Avalonia UI
+    /// thread: Post callbacks queue up and run only while the owning thread pumps.
+    /// </summary>
+    private sealed class PumpingSynchronizationContext : SynchronizationContext
+    {
+        private readonly System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback Callback, object? State)> _queue = [];
+
+        public override void Post(SendOrPostCallback d, object? state) => _queue.Add((d, state));
+
+        public void PumpOne(TimeSpan timeout)
+        {
+            if (_queue.TryTake(out var work, timeout))
+            {
+                work.Callback(work.State);
+            }
+        }
+    }
 
     private static async Task RunCoreDependentTest(Func<CameraEnvironment, Task> body)
     {

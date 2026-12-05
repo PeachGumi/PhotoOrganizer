@@ -798,9 +798,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
     {
         var preferences = new AppPreferences(
             DestinationPath,
-            MediaClassifier.ParseRawExtensions(RawExtensionsText),
-            CameraAutoImport,
-            CameraEventNamePreference);
+            MediaClassifier.ParseRawExtensions(RawExtensionsText));
         if (!_preferencesStore.Save(preferences, out var error) && !string.IsNullOrWhiteSpace(error))
         {
             AppendLog($"設定保存失敗: {error}");
