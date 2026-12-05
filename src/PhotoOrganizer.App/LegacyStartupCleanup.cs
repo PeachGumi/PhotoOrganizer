@@ -35,7 +35,8 @@ internal static class LegacyStartupCleanup
     private static void RemoveWindowsRunValue()
     {
         using var key = Registry.CurrentUser.OpenSubKey(WindowsRunKey, writable: true);
-        if (key?.GetValue(WindowsValueName) is not string value || string.IsNullOrWhiteSpace(value)) return;
+        if (key?.GetValue(WindowsValueName) is not string value
+            || !value.Contains("PhotoOrganizer", StringComparison.OrdinalIgnoreCase)) return;
         key.DeleteValue(WindowsValueName, throwOnMissingValue: false);
         Trace.WriteLine("Photo Organizer removed the legacy Windows login startup entry.");
     }
