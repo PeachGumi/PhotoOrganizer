@@ -60,7 +60,7 @@ internal static class LegacyStartupCleanup
     /// Deletes the plist only when its ProgramArguments clearly launch this application.
     /// A plist the user recreated for unrelated reasons, or one pointing elsewhere, is left alone.
     /// </summary>
-    internal static bool TryRemoveMacPlistIfOurs(string plistPath, bool bootout = true)
+    internal static bool TryRemoveMacPlistIfOurs(string plistPath)
     {
         if (!File.Exists(plistPath)) return false;
         string contents;
@@ -75,7 +75,9 @@ internal static class LegacyStartupCleanup
 
         if (!PlistTargetsThisApp(contents)) return false;
 
-        if (bootout && OperatingSystem.IsMacOS()) TryBootout(plistPath);
+        // Delete the file only. Do not bootout: when this process was itself started by
+        // the legacy agent, bootout would terminate the app that is running the cleanup.
+        // Without the file the agent never launches again at the next login.
         File.Delete(plistPath);
         return true;
     }
@@ -121,23 +123,4 @@ internal static class LegacyStartupCleanup
 
         return false;
     }
-
-    [SupportedOSPlatform("macos")]
-    private static void TryBootout(string plistPath) => RunLaunchctl("bootout", $"gui/{geteuid()}", plistPath);
-
-    [SupportedOSPlatform("macos")]
-    private static void RunLaunchctl(params string[] arguments)
-    {
-        if (!File.Exists("/bin/launchctl")) return;
-        _ = BoundedProcessRunner.Run(
-            "/bin/launchctl",
-            arguments,
-            TimeSpan.FromSeconds(3));
-        // Failure is intentionally non-fatal: removing the plist file alone already
-        // prevents the agent from ever launching again at the next login.
-    }
-
-    [System.Runtime.InteropServices.DllImport("libSystem.B.dylib")]
-    [SupportedOSPlatform("macos")]
-    private static extern uint geteuid();
 }

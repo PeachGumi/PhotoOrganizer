@@ -55,17 +55,17 @@ public sealed class LegacyStartupCleanupTests
             File.WriteAllText(matching, BuildPlist(
                 "/Applications/PhotoOrganizer.app/Contents/MacOS/PhotoOrganizer", true));
 
-            Assert.IsTrue(LegacyStartupCleanup.TryRemoveMacPlistIfOurs(matching, bootout: false));
+            Assert.IsTrue(LegacyStartupCleanup.TryRemoveMacPlistIfOurs(matching));
             Assert.IsFalse(File.Exists(matching));
 
             var foreign = Path.Combine(directory, "foreign.plist");
             File.WriteAllText(foreign, BuildPlist("/usr/local/bin/some-other-tool", false));
 
-            Assert.IsFalse(LegacyStartupCleanup.TryRemoveMacPlistIfOurs(foreign, bootout: false));
+            Assert.IsFalse(LegacyStartupCleanup.TryRemoveMacPlistIfOurs(foreign));
             Assert.IsTrue(File.Exists(foreign), "A foreign agent plist must not be deleted.");
 
             var missing = Path.Combine(directory, "missing.plist");
-            Assert.IsFalse(LegacyStartupCleanup.TryRemoveMacPlistIfOurs(missing, bootout: false));
+            Assert.IsFalse(LegacyStartupCleanup.TryRemoveMacPlistIfOurs(missing));
         }
         finally
         {
