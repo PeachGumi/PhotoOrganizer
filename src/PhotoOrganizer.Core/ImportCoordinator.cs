@@ -26,7 +26,7 @@ public sealed class ImportCoordinator
     {
         _classifier = classifier;
         _scanner = new MediaScanner(classifier, volumeProvider);
-        _copyService = new SafeCopyService(durabilityService);
+        _copyService = new SafeCopyService(durabilityService, destinationHashStore);
         _verifier = new FormatSafetyVerifier(
             classifier,
             volumeProvider,
