@@ -374,6 +374,56 @@ public sealed class ImportCoordinatorTests
         Assert.AreEqual(1, result.Summary.TotalSupported);
     }
 
+    [TestMethod]
+    public async Task EventDateKeyOverride_PinsEventFolderToOverrideDate()
+    {
+        using var env = TestEnvironment.Create();
+        var source = env.AddCameraFile("DCIM/DSC_0001.jpg", "camera-data", new DateTime(2026, 5, 6, 10, 0, 0));
+        var coordinator = env.CreateCoordinator();
+        var scan = coordinator.ScanCard(env.CardRoot);
+
+        var result = await coordinator.ImportAsync(
+            scan.Session!,
+            env.DestinationRoot,
+            "Event",
+            progress: null,
+            cancellationToken: default,
+            eventDateKeyOverride: "2026-01-15");
+
+        Assert.IsTrue(result.IsSafeToReuse, result.Message);
+        var pinned = Path.Combine(env.DestinationRoot, "2026", "2026-01-15_Event", "JPG", "DSC_0001.jpg");
+        Assert.IsTrue(File.Exists(pinned), "The override date must decide the event folder.");
+        Assert.IsFalse(Directory.Exists(Path.Combine(env.DestinationRoot, "2026", "2026-05-06_Event")),
+            "The natural capture date must not create a second event folder when an override is pinned.");
+        Assert.AreEqual("camera-data", File.ReadAllText(source));
+    }
+
+    [TestMethod]
+    [DataRow("not-a-date")]
+    [DataRow("2026/01/15")]
+    [DataRow("../../escape")]
+    [DataRow("2026-1-5")]
+    public async Task EventDateKeyOverride_InvalidFormat_BlockedBeforeCopy(string overrideKey)
+    {
+        using var env = TestEnvironment.Create();
+        env.AddCameraFile("DCIM/DSC_0001.jpg", "camera-data", new DateTime(2026, 5, 6, 10, 0, 0));
+        var coordinator = env.CreateCoordinator();
+        var scan = coordinator.ScanCard(env.CardRoot);
+
+        var result = await coordinator.ImportAsync(
+            scan.Session!,
+            env.DestinationRoot,
+            "Event",
+            progress: null,
+            cancellationToken: default,
+            eventDateKeyOverride: overrideKey);
+
+        Assert.AreEqual(ImportSafetyStatus.Blocked, result.Status, result.Message);
+        Assert.AreEqual(0, result.Summary.Copied, "A malformed override must be rejected before any copy.");
+        Assert.AreEqual(0, Directory.EnumerateFiles(env.DestinationRoot, "*", SearchOption.AllDirectories).Count(),
+            "Nothing may reach the destination when the override is malformed.");
+    }
+
     private sealed class InlineProgress(Action<ImportProgress> callback) : IProgress<ImportProgress>
     {
         public void Report(ImportProgress value) => callback(value);
