@@ -332,6 +332,10 @@ public sealed class ImportCoordinator
 
             var copied = 0;
             var failed = 0;
+            // Destination paths proven by this run's copies. Final verification
+            // merges them into the lookup-time index instead of rescanning the
+            // library; every match is still re-proven by a post-durability read.
+            var copiedDestinationPaths = new List<string>();
             void ApplyCopyResults(IEnumerable<PendingCopyResult> completed)
             {
                 foreach (var completedCopy in completed)
@@ -344,10 +348,18 @@ public sealed class ImportCoordinator
                     else if (completedCopy.Result.Status == CopyStatus.Copied)
                     {
                         copied++;
+                        if (completedCopy.Result.DestinationPath is not null)
+                        {
+                            copiedDestinationPaths.Add(completedCopy.Result.DestinationPath);
+                        }
                     }
                     else
                     {
                         skipped++;
+                        if (completedCopy.Result.DestinationPath is not null)
+                        {
+                            copiedDestinationPaths.Add(completedCopy.Result.DestinationPath);
+                        }
                     }
                 }
             }
@@ -487,7 +499,7 @@ public sealed class ImportCoordinator
                 "Verifying destination SHA-256 and durable storage commit."));
 
             var verification = await _verifier
-                .VerifyAsync(rescan.Files, destination, cancellationToken)
+                .VerifyAsync(rescan.Files, destination, cancellationToken, lookup.FileIndex, copiedDestinationPaths)
                 .ConfigureAwait(false);
 
             if (!StorageMatches(session, destinationIdentity, destination))

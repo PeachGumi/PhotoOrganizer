@@ -50,7 +50,37 @@ public sealed class FormatSafetyVerifier
     {
         try
         {
-            return await VerifyCoreAsync(sourceFiles, destinationRoot, cancellationToken).ConfigureAwait(false);
+            return await VerifyCoreAsync(sourceFiles, destinationRoot, cancellationToken, null, null).ConfigureAwait(false);
+        }
+        finally
+        {
+            _hashStore?.Save();
+        }
+    }
+
+    /// <summary>
+    /// Verification entry point used by the import pipeline. The index captured by
+    /// the lookup phase is reused instead of rescanning the destination library;
+    /// the copy results of this run are merged in after statting each path. A
+    /// stale index can only hide candidates (fail-closed), and every match is
+    /// still proven by a fresh post-durability SHA-256 read.
+    /// </summary>
+    internal async Task<FormatVerificationResult> VerifyAsync(
+        IEnumerable<string> sourceFiles,
+        string destinationRoot,
+        CancellationToken cancellationToken,
+        DestinationFileIndex? existingIndex,
+        IReadOnlyCollection<string>? additionalDestinationPaths)
+    {
+        try
+        {
+            return await VerifyCoreAsync(
+                    sourceFiles,
+                    destinationRoot,
+                    cancellationToken,
+                    existingIndex,
+                    additionalDestinationPaths)
+                .ConfigureAwait(false);
         }
         finally
         {
@@ -61,7 +91,9 @@ public sealed class FormatSafetyVerifier
     private async Task<FormatVerificationResult> VerifyCoreAsync(
         IEnumerable<string> sourceFiles,
         string destinationRoot,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        DestinationFileIndex? existingIndex,
+        IReadOnlyCollection<string>? additionalDestinationPaths)
     {
         var supported = sourceFiles
             .Where(_classifier.IsSupported)
@@ -75,11 +107,29 @@ public sealed class FormatSafetyVerifier
             return new FormatVerificationResult(0, 0, [], ["No supported media exists to verify."]);
         }
 
-        var destinationIndex = DestinationFileIndexer.Build(
-            destinationRoot,
-            _volumeProvider,
-            requireExistingRoot: true,
-            cancellationToken: cancellationToken);
+        DestinationFileIndex destinationIndex;
+        if (existingIndex is null)
+        {
+            // Standalone verification without a lookup phase: the only correct
+            // index is a fresh scan of the whole destination library.
+            destinationIndex = DestinationFileIndexer.Build(
+                destinationRoot,
+                _volumeProvider,
+                requireExistingRoot: true,
+                cancellationToken: cancellationToken);
+        }
+        else
+        {
+            // Import pipeline: reuse the lookup-time index. The scan errors are
+            // carried over so verification stays fail-closed, and the root itself
+            // is re-checked because the lookup tolerated a not-yet-existing root.
+            var carriedErrors = new List<string>(existingIndex.Errors);
+            ValidateDestinationRoot(destinationRoot, carriedErrors);
+            destinationIndex = new DestinationFileIndex(
+                MergeCopiedPaths(existingIndex.FilesBySize, additionalDestinationPaths),
+                carriedErrors);
+        }
+
         if (destinationIndex.Errors.Count > 0)
         {
             return new FormatVerificationResult(
@@ -95,6 +145,9 @@ public sealed class FormatSafetyVerifier
         // never approve reuse by itself: every source-to-destination match receives a
         // fresh durability sync and post-sync hash below.
         var destinationHashCache = new AsyncHashCache(_hasher, _hashStore);
+        // Memoizes only the pre-hash candidate path validations within this
+        // invocation. The post-durability re-validations never use it.
+        var validationCache = new PathValidationCache();
         var results = new SourceVerificationResult[supported.Length];
 
         if (_maxDegreeOfParallelism == 1)
@@ -106,6 +159,7 @@ public sealed class FormatSafetyVerifier
                     supported[sourceIndex],
                     destinationIndex.FilesBySize,
                     destinationHashCache,
+                    validationCache,
                     cancellationToken).ConfigureAwait(false);
             }
         }
@@ -126,6 +180,7 @@ public sealed class FormatSafetyVerifier
                         supported[sourceIndex],
                         destinationIndex.FilesBySize,
                         destinationHashCache,
+                        validationCache,
                         token).ConfigureAwait(false);
                 }).ConfigureAwait(false);
         }
@@ -156,6 +211,7 @@ public sealed class FormatSafetyVerifier
         string source,
         Dictionary<long, List<string>> filesBySize,
         AsyncHashCache destinationHashCache,
+        PathValidationCache validationCache,
         CancellationToken cancellationToken)
     {
         var errors = new List<string>();
@@ -202,9 +258,14 @@ public sealed class FormatSafetyVerifier
 
                 try
                 {
-                    if (!PathSafety.TryValidateDirectFilesystemPath(candidate, out var candidatePathError))
+                    // Pre-hash validation is memoized within this invocation only. Any
+                    // replacement after this point is caught by the unmemoized re-validation
+                    // after durable synchronization, before the candidate can prove reuse.
+                    string? candidatePathError;
+                    var preValidation = validationCache.Validate(candidate);
+                    if (!preValidation.Valid)
                     {
-                        errors.Add($"{candidate}: destination path is not direct: {candidatePathError}");
+                        errors.Add($"{candidate}: destination path is not direct: {preValidation.Error}");
                         continue;
                     }
 
@@ -284,6 +345,82 @@ public sealed class FormatSafetyVerifier
             errors.Add($"{source}: {ex.Message}");
             return new SourceVerificationResult(false, errors);
         }
+    }
+
+    // Mirrors the root checks of DestinationFileIndexer with requireExistingRoot: true.
+    // Verification can never approve reuse for a missing or aliased destination root.
+    private static void ValidateDestinationRoot(string destinationRoot, List<string> errors)
+    {
+        if (string.IsNullOrWhiteSpace(destinationRoot))
+        {
+            errors.Add("Destination root does not exist or is not a directory.");
+            return;
+        }
+
+        if (!PathSafety.TryValidateDirectFilesystemPath(destinationRoot, out var pathError))
+        {
+            errors.Add($"Destination root is not a direct filesystem path: {pathError}");
+            return;
+        }
+
+        if (!Directory.Exists(destinationRoot))
+        {
+            errors.Add("Destination root does not exist or is not a directory.");
+        }
+    }
+
+    // Copies the lookup-time buckets and adds this run's copy results. Every added
+    // path is stat'ed for its real size; a file missing or unreadable here simply
+    // never becomes a candidate, which can only fail closed. Buckets are copied so
+    // the caller-owned index is never mutated.
+    private static Dictionary<long, List<string>> MergeCopiedPaths(
+        Dictionary<long, List<string>> filesBySize,
+        IReadOnlyCollection<string>? additionalDestinationPaths)
+    {
+        var merged = filesBySize.ToDictionary(
+            pair => pair.Key,
+            pair => new List<string>(pair.Value));
+
+        if (additionalDestinationPaths is null)
+        {
+            return merged;
+        }
+
+        foreach (var path in additionalDestinationPaths)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                continue;
+            }
+
+            FileInfo info;
+            try
+            {
+                info = new FileInfo(path);
+                if (!info.Exists || info.Length <= 0)
+                {
+                    continue;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                continue;
+            }
+
+            var fullPath = Path.GetFullPath(path);
+            if (!merged.TryGetValue(info.Length, out var bucket))
+            {
+                bucket = [];
+                merged[info.Length] = bucket;
+            }
+
+            if (!bucket.Contains(fullPath, PathComparer.Instance))
+            {
+                bucket.Add(fullPath);
+            }
+        }
+
+        return merged;
     }
 
     private sealed record SourceVerificationResult(bool Matched, IReadOnlyList<string> Errors, bool FlushOnly = false);
