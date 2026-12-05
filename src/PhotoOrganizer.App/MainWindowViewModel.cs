@@ -503,12 +503,12 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
 
             if (_scanSession is null && HasSelectedSd)
             {
-                return "選択したカードの確認が完了していません。下の状態を確認し、カードを挿し直すか「SDカードを選択…」から選択し直してください。";
+                return "選択したカードの確認が完了していません。下の状態を確認し、カードを挿し直すかSDカード欄の「選択…」から選択し直してください。";
             }
 
             if (_scanSession is null)
             {
-                return "SDカードを挿すと自動検出します。検出されない場合は「SDカードを選択…」からカード内のフォルダを選択してください。";
+                return "SDカードを挿すと自動検出します。検出されない場合はSDカード欄の「選択…」からカード内のフォルダを選択してください。";
             }
 
             if (DestinationNeedsReselection)
