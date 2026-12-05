@@ -132,14 +132,20 @@ public sealed class CameraWorkflowTests
         public static CameraDeviceInfo Device(string deviceId = "dev-1", string serial = "SN-1") =>
             new(deviceId, "FAKE GR", serial, null, CameraTransport.Usb);
 
-        public static CameraItem Item(string itemId, string name, long size, string? folder = "DCIM/100FAKE") =>
+        public static CameraItem Item(
+            string itemId,
+            string name,
+            long size,
+            string? folder = "DCIM/100FAKE",
+            DateTimeOffset? created = null,
+            DateTimeOffset? modified = null) =>
             new(
                 itemId,
                 folder is null ? name : $"{folder}/{name}",
                 name,
                 size,
-                new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.Zero),
-                new DateTimeOffset(2026, 12, 1, 10, 1, 0, TimeSpan.Zero));
+                created ?? new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.Zero),
+                modified ?? new DateTimeOffset(2026, 12, 1, 10, 1, 0, TimeSpan.Zero));
 
         public void Dispose()
         {
@@ -567,6 +573,45 @@ public sealed class CameraWorkflowTests
         {
             Assert.AreEqual(1, Directory.EnumerateFiles(environment.DestinationPath, name, SearchOption.AllDirectories).Count(),
                 $"{name}: exactly one copy in the library.");
+        }
+    });
+
+    [TestMethod]
+    public async Task CameraImport_MultipleBatches_AllFilesLandInSingleEventFolderWithOldestDate() => await RunCoreDependentTest(async environment =>
+    {
+        // The byte limit forces three one-file batches. Capture dates straddle two days,
+        // so a per-batch date resolution would split one import into two event folders —
+        // the real-hardware bug (478 files split across 2026-11-28 / 2026-12-04). One
+        // import must produce exactly one event folder, keyed by the oldest capture date
+        // of the whole import. The UTC times stay on the same local date under every
+        // plausible test-machine timezone (±12h), so the mtime fallback keys are exact.
+        var older = new DateTimeOffset(2026, 11, 28, 10, 0, 0, TimeSpan.Zero);
+        var newer = new DateTimeOffset(2026, 12, 4, 10, 0, 0, TimeSpan.Zero);
+        using var viewModel = environment.CreateViewModel();
+        environment.Service.SetCatalog([
+            CameraEnvironment.Item("it-1", "IMG_0001.JPG", 100, created: older, modified: older),
+            CameraEnvironment.Item("it-2", "IMG_0002.JPG", 100, created: newer, modified: newer),
+            CameraEnvironment.Item("it-3", "IMG_0003.JPG", 100, created: newer, modified: newer)
+        ]);
+        viewModel.CameraMaxBatchBytes = 150;
+        viewModel.EventName = "テスト撮影";
+
+        await ConnectAndStartManually(viewModel, environment.Service);
+        Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadCalls >= 3, 20000),
+            "All three batched items must be transferred." + viewModel.LogText);
+        await WaitForAsync(() => !viewModel.IsBusy);
+
+        var eventFolders = Directory
+            .EnumerateDirectories(environment.DestinationPath, "*_テスト撮影", SearchOption.AllDirectories)
+            .ToArray();
+        Assert.AreEqual(1, eventFolders.Length,
+            $"One import must produce exactly one event folder regardless of batching: {string.Join(" | ", eventFolders)}");
+        StringAssert.Contains(eventFolders[0].Replace('\\', '/'), "2026-11-28",
+            "The event folder must be keyed by the oldest capture date of the whole import.");
+        foreach (var name in new[] { "IMG_0001.JPG", "IMG_0002.JPG", "IMG_0003.JPG" })
+        {
+            Assert.AreEqual(1, Directory.EnumerateFiles(eventFolders[0], name, SearchOption.AllDirectories).Count(),
+                $"{name} must exist exactly once inside the single event folder.");
         }
     });
 

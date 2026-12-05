@@ -171,12 +171,19 @@ public sealed class ImportCoordinator
             []);
     }
 
+    /// <param name="eventDateKeyOverride">
+    /// When non-null, a strict "yyyy-MM-dd" key that replaces the per-run capture-date
+    /// resolution as the event folder date. A camera import transfers in batches, each
+    /// of which is a separate ImportAsync run; without pinning, every batch would derive
+    /// its own earliest date and one import could split across multiple event folders.
+    /// </param>
     public async Task<ImportRunResult> ImportAsync(
         ImportScanSession session,
         string destinationRoot,
         string eventName,
         IProgress<ImportProgress>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? eventDateKeyOverride = null)
     {
         var warnings = new List<string>();
         var errors = new List<string>();
@@ -205,6 +212,25 @@ public sealed class ImportCoordinator
             if (string.IsNullOrWhiteSpace(eventName))
             {
                 return Blocked("Event name is empty.", summary);
+            }
+
+            string? pinnedDateKey = null;
+            if (eventDateKeyOverride is not null)
+            {
+                // The key becomes a path component, so nothing but the exact canonical
+                // shape is accepted; the check runs before any scanning or copying.
+                if (!DateTime.TryParseExact(
+                        eventDateKeyOverride,
+                        "yyyy-MM-dd",
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.None,
+                        out var pinnedDate)
+                    || pinnedDate.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) != eventDateKeyOverride)
+                {
+                    return Blocked("The event date key override is not a valid yyyy-MM-dd key.", summary);
+                }
+
+                pinnedDateKey = eventDateKeyOverride;
             }
 
             var destination = PathSafety.Normalize(destinationRoot);
@@ -292,13 +318,23 @@ public sealed class ImportCoordinator
                 warnings.Add($"Skipped {skipped} file(s) already proven byte-identical in the destination library.");
             }
 
-            IEnumerable<string> dateFiles = pending.Length == 0 ? initialFiles : pending;
-            var dateResolution = _dateResolver.ResolveDateSummary(dateFiles);
-            var dateKey = dateResolution.EarliestDateKey;
-            var dateKeys = dateResolution.DateKeys;
-            if (dateKeys.Count > 1)
+            string dateKey;
+            if (pinnedDateKey is not null)
             {
-                warnings.Add($"Multiple capture dates detected ({string.Join(", ", dateKeys)}); using earliest date {dateKey}.");
+                // A multi-batch camera import pins the key of its first batch so every
+                // batch of the same import shares one event folder.
+                dateKey = pinnedDateKey;
+            }
+            else
+            {
+                IEnumerable<string> dateFiles = pending.Length == 0 ? initialFiles : pending;
+                var dateResolution = _dateResolver.ResolveDateSummary(dateFiles);
+                dateKey = dateResolution.EarliestDateKey;
+                var dateKeys = dateResolution.DateKeys;
+                if (dateKeys.Count > 1)
+                {
+                    warnings.Add($"Multiple capture dates detected ({string.Join(", ", dateKeys)}); using earliest date {dateKey}.");
+                }
             }
 
             var sanitizedEvent = SanitizeEventName(eventName);
