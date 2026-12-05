@@ -16,10 +16,12 @@ public sealed class SafeCopyService
 {
     private const int BufferSize = 8 * 1024 * 1024;
     private readonly IFileDurabilityService _durability;
+    private readonly DestinationHashStore? _hashStore;
 
-    public SafeCopyService(IFileDurabilityService? durability = null)
+    public SafeCopyService(IFileDurabilityService? durability = null, DestinationHashStore? hashStore = null)
     {
         _durability = durability ?? new PlatformFileDurabilityService();
+        _hashStore = hashStore;
     }
 
     public async Task<CopyResult> CopyAsync(
@@ -236,6 +238,12 @@ public sealed class SafeCopyService
                 return new CopyResult(CopyStatus.Failed, finalPath, "Final copy SHA-256 verification failed.");
             }
 
+            // The hash was just proven by a real post-finalization read. Remembering it
+            // costs nothing and lets the verification prefilter skip re-reading this
+            // file over the network. The store only ever rules candidates out, so this
+            // cannot weaken the reuse decision.
+            RememberStableHash(finalPath, finalInfo, finalHash);
+
             return new CopyResult(CopyStatus.Copied, finalPath);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -353,6 +361,21 @@ public sealed class SafeCopyService
         return new CopyResult(CopyStatus.SkippedDuplicate, path);
     }
 
+    private void RememberStableHash(string path, FileInfo beforeRead, string hash)
+    {
+        if (_hashStore is null || !beforeRead.Exists)
+        {
+            return;
+        }
+
+        // Only remember the hash when the file did not visibly change while it was read.
+        var after = new FileInfo(path);
+        if (after.Exists && after.Length == beforeRead.Length && after.LastWriteTimeUtc == beforeRead.LastWriteTimeUtc)
+        {
+            _hashStore.Put(path, beforeRead.Length, beforeRead.LastWriteTimeUtc, hash);
+        }
+    }
+
     private static bool TryDeleteTemporaryBeforeDuplicate(string temporaryPath, out string? error)
     {
         error = null;
@@ -372,7 +395,7 @@ public sealed class SafeCopyService
         }
     }
 
-    private static async Task<(string Path, bool IsDuplicate)> ResolveDestinationAsync(
+    private async Task<(string Path, bool IsDuplicate)> ResolveDestinationAsync(
         string sourcePath,
         string destinationDirectory,
         long sourceSize,
@@ -412,7 +435,24 @@ public sealed class SafeCopyService
                 continue;
             }
 
+            // Exclusion-only prefilter: a stored hash that already differs from the
+            // source can never turn into a match, so the read is skipped. A stored
+            // hash equal to the source hash proves nothing; the candidate is always
+            // read before it may count as a duplicate.
+            if (_hashStore is not null
+                && _hashStore.TryGet(candidate, candidateInfo.Length, candidateInfo.LastWriteTimeUtc, out var storedHash)
+                && !string.Equals(storedHash, sourceHash, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
             var candidateHash = await Hashing.Sha256Async(candidate, cancellationToken).ConfigureAwait(false);
+
+            // Remember the measured hash whenever the file demonstrably did not
+            // change during the read. This both repairs stale entries and avoids
+            // re-reading the same unchanged candidate on later imports.
+            RememberStableHash(candidate, candidateInfo, candidateHash);
+
             if (string.Equals(candidateHash, sourceHash, StringComparison.Ordinal))
             {
                 return (candidate, true);
