@@ -41,8 +41,18 @@ public sealed partial class MainWindowViewModel
             SetProgressState("保存先ライブラリを照合中…", indeterminate: true);
             AppendLog("取り込み開始。コピー完了だけではSDカード再利用可能とは判定しません。");
 
-            await ValidateDestinationAsync().ConfigureAwait(true);
+            var validationOutcome = await ValidateDestinationAsync(importCancellation.Token).ConfigureAwait(true);
             importCancellation.Token.ThrowIfCancellationRequested();
+            if (validationOutcome == DestinationValidationOutcome.TimedOut)
+            {
+                // Fail closed: an unresponsive destination can never be verified, so the
+                // import must not start. The busy flag unwinds normally in the finally.
+                SetBlocked("保存先が応答しません。接続状態を確認して利用できる保存先を選び直してから、取り込みをやり直してください。");
+                ShowSafetyPanel = true;
+                SetProgressState("保存先が応答しません");
+                AppendLog("取り込み中止: 保存先の確認がタイムアウトしました。コピーは開始されていません。");
+                return;
+            }
             if (!IsCurrentImportInput(session, destination, eventName, destinationIdentity: null))
             {
                 HandleImportInputChanged();
@@ -201,8 +211,15 @@ public sealed partial class MainWindowViewModel
 
         try
         {
-            return _storageSessions.Matches(session.SourceIdentity, session.CardRoot)
-                && (destinationIdentity is null || _storageSessions.Matches(destinationIdentity, destination));
+            // One volume-enumeration snapshot proves both identities; separate Matches
+            // calls would enumerate twice and could observe a split-brain mount state.
+            return destinationIdentity is null
+                ? _storageSessions.Matches(session.SourceIdentity, session.CardRoot)
+                : _storageSessions.MatchesPair(
+                    session.SourceIdentity,
+                    session.CardRoot,
+                    destinationIdentity,
+                    destination);
         }
         catch
         {

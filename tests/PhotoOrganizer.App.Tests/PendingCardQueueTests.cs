@@ -41,14 +41,18 @@ public sealed class PendingCardQueueTests
 
         Assert.IsNotNull(firstResult);
         Assert.IsTrue(firstResult.IsNoSupportedMedia);
-        Assert.AreEqual(PathSafety.Normalize(validCard), viewModel.SelectedSdPath);
+        // The pending queue drains through the idle watcher as a fire-and-forget
+        // chain, so the follow-up scan settles asynchronously.
+        Assert.IsTrue(
+            await WaitForAsync(() => viewModel.SelectedSdPath == PathSafety.Normalize(validCard) && !viewModel.IsBusy),
+            "The queued card was not scanned after the first scan completed.");
         Assert.AreEqual("RAW:0 / JPG:1 / 動画:0", viewModel.CountLabel);
         Assert.AreEqual("取り込み準備完了", viewModel.ProgressLabel);
         Assert.AreEqual(0, viewModel.PendingSdCount);
     }
 
     [TestMethod]
-    public async Task SafetyFailure_DoesNotAutoAdvanceToQueuedCard()
+    public async Task SafetyFailure_KeepsQueuedCardUntilFailedCardIsRemoved()
     {
         using var temp = new TempDirectory();
         var brokenCard = Directory.CreateDirectory(Path.Combine(temp.Path, "01-broken-card")).FullName;
@@ -81,15 +85,25 @@ public sealed class PendingCardQueueTests
         Assert.IsNotNull(firstResult);
         Assert.AreEqual(ScanFailureReason.MissingPhysicalDeviceIdentity, firstResult.FailureReason);
         Assert.AreEqual(string.Empty, viewModel.SelectedSdPath);
-        Assert.AreEqual("スキャン失敗", viewModel.ProgressLabel);
+        // The failed card is still inserted and its context actionable: the queue
+        // must not advance over the fail-closed state on its own.
+        Assert.IsTrue(
+            await WaitForAsync(() => viewModel.ProgressLabel == "スキャン失敗"),
+            "The scan failure did not settle visibly.");
         Assert.AreEqual(1, viewModel.PendingSdCount);
         StringAssert.Contains(viewModel.SafetyDetail, "物理デバイス情報");
 
         sessions.MarkRemoved(brokenCard);
         await InvokeVolumeRemovalAsync(viewModel, brokenCard);
 
-        Assert.AreEqual(1, viewModel.PendingSdCount);
-        Assert.AreEqual(string.Empty, viewModel.SelectedSdPath);
+        // Once the failed card is physically removed there is nothing left to act
+        // on, so the waiting card is scanned instead of stalling forever.
+        Assert.IsTrue(
+            await WaitForAsync(() =>
+                viewModel.SelectedSdPath == PathSafety.Normalize(validCard)
+                && viewModel.PendingSdCount == 0
+                && !viewModel.IsBusy),
+            $"The queued card did not drain after the failed card was removed. Log: {viewModel.LogText}");
     }
 
     [TestMethod]
@@ -129,8 +143,12 @@ public sealed class PendingCardQueueTests
 
         Assert.IsNotNull(firstResult);
         Assert.IsTrue(firstResult.IsNoSupportedMedia);
+        // The drain must stop at the broken card (fail-closed) and keep the later
+        // card pending: the broken card's context stays actionable while inserted.
+        Assert.IsTrue(
+            await WaitForAsync(() => viewModel.ProgressLabel == "スキャン失敗" && !viewModel.IsBusy),
+            "The drain did not stop at the broken card.");
         Assert.AreEqual(string.Empty, viewModel.SelectedSdPath);
-        Assert.AreEqual("スキャン失敗", viewModel.ProgressLabel);
         Assert.AreEqual(1, viewModel.PendingSdCount);
         StringAssert.Contains(viewModel.SafetyDetail, "物理デバイス情報");
     }
@@ -175,6 +193,17 @@ public sealed class PendingCardQueueTests
             FirstEnumerationEntered.Dispose();
             ReleaseFirstEnumeration.Dispose();
         }
+    }
+
+    private static async Task<bool> WaitForAsync(Func<bool> condition, int milliseconds = 10000)
+    {
+        var deadline = DateTime.Now.AddMilliseconds(milliseconds);
+        while (DateTime.Now < deadline)
+        {
+            if (condition()) return true;
+            await Task.Delay(25);
+        }
+        return condition();
     }
 
     private static Task InvokeVolumeRemovalAsync(MainWindowViewModel viewModel, string root)

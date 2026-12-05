@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Avalonia.Media;
 using Avalonia.Threading;
 using PhotoOrganizer.Core;
 
@@ -122,7 +123,7 @@ public sealed partial class MainWindowViewModel
             RemoveQueuedCard(result.Session.CardRoot);
             UpdateCounts(result.Session.Files);
             RefreshLightweightInputValidation();
-            await ValidateDestinationAsync().ConfigureAwait(true);
+            await ValidateDestinationAsync(scanCancellation.Token).ConfigureAwait(true);
             SetNotVerified("完全スキャン済み。取り込み後の再スキャン、保存先実ファイルのサイズ・SHA-256照合、永続媒体への同期が完了するまでSDカードを再利用しないでください。");
             SetProgressState("取り込み準備完了");
             AppendLog($"スキャン完了: {result.Session.Files.Count} 件 / {CountLabel}");
@@ -243,9 +244,10 @@ public sealed partial class MainWindowViewModel
         {
             selectedRemoved = false;
         }
-        var shouldDrainPendingAfterRemoval = selectedRemoved
-            && !IsBusy
-            && IsSafeToReuseCurrentCard;
+        // Captured before ClearScanSession resets it: a verified card that is pulled
+        // exactly as instructed was fully confirmed, so the removal is a completion
+        // event, not an unverified-abort warning.
+        var verifiedBeforeRemoval = selectedRemoved && IsSafeToReuseCurrentCard;
 
         if (expectedEjectRemoval)
         {
@@ -258,10 +260,25 @@ public sealed partial class MainWindowViewModel
         {
             CancelActiveOperation("SDカード取り外し");
             ClearScanSession();
-            SetBlocked("処理対象のSDカードが取り外されました。必要な確認が完了していないため、処理結果を再確認してください。");
-            ShowSafetyPanel = true;
-            SetProgressState("SDカードが取り外されました");
-            AppendLog("SDカード取り外し: スキャン結果と安全確認状態をリセットしました。");
+            if (verifiedBeforeRemoval)
+            {
+                // The verification was completed before removal, so nothing is
+                // unconfirmed: keep the completion panel coherent with a neutral,
+                // truthful state instead of the false "unverified" blocked warning.
+                SafetyHeadline = "検証済みのSDカードが取り外されました";
+                SafetyDetail = "取り込みと保存先照合は取り外し前に完了しています。このカードは案内どおり取り外されました。次のカードを挿すと続きを処理します。";
+                SafetyBrush = Brushes.ForestGreen;
+                ShowSafetyPanel = true;
+                SetProgressState("検証済みのSDカードが取り外されました");
+                AppendLog("検証済みのSDカードが取り外されました。完了状態はそのまま次の取り込みへ進めます。");
+            }
+            else
+            {
+                SetBlocked("処理対象のSDカードが取り外されました。必要な確認が完了していないため、処理結果を再確認してください。");
+                ShowSafetyPanel = true;
+                SetProgressState("SDカードが取り外されました");
+                AppendLog("SDカード取り外し: スキャン結果と安全確認状態をリセットしました。");
+            }
         }
 
         if (destinationRemoved)
@@ -280,7 +297,10 @@ public sealed partial class MainWindowViewModel
             AppendLog("警告: 処理中に使用ストレージが取り外されました。最終判定はfail-closedになります。");
         }
 
-        if (shouldDrainPendingAfterRemoval)
+        // Once the removed card's context is cleared there is nothing left to act on:
+        // resuming the pending queue never hides an actionable failure. Busy operations
+        // additionally re-drain from the idle watcher when they unwind.
+        if (selectedRemoved && _scanSession is null)
         {
             await ScanNextPendingIfPossibleAsync().ConfigureAwait(true);
         }
@@ -340,16 +360,19 @@ public sealed partial class MainWindowViewModel
         RaisePendingState();
     }
 
+    // The queue is only drained while no card context exists. A scan failure keeps
+    // the context (HasSelectedSd) deliberately, so the fail-closed state stays
+    // visible instead of being overwritten by the next card.
     private async Task ScanNextPendingIfPossibleAsync()
     {
-        if (_drainingPendingCards || _disposed || IsBusy || _scanSession is not null) return;
+        if (_drainingPendingCards || _disposed || IsBusy || _scanSession is not null || HasSelectedSd) return;
 
         _drainingPendingCards = true;
         try
         {
             while (_pendingCards.Count > 0)
             {
-                if (_disposed || IsBusy || _scanSession is not null) return;
+                if (_disposed || IsBusy || _scanSession is not null || HasSelectedSd) return;
 
                 var next = _pendingCards[0];
                 _pendingCards.RemoveAt(0);
@@ -367,6 +390,19 @@ public sealed partial class MainWindowViewModel
         {
             _drainingPendingCards = false;
         }
+    }
+
+    // Whenever the workflow is idle with no card context left, resume the pending
+    // queue. This is the single drain trigger every exit path shares: card removal,
+    // scan completion, eject, and lost races against camera imports all end here.
+    // No busy-transition tracking is needed: the gate itself (pending cards plus a
+    // fully cleared context) already makes a spurious drain impossible.
+    private void OnCardWorkflowPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(IsBusy)) return;
+        if (IsBusy || _disposed || _scanSession is not null || HasSelectedSd || _pendingCards.Count == 0) return;
+
+        _ = ObserveUiTaskAsync("待機中SDカードのスキャン", ScanNextPendingIfPossibleAsync);
     }
 
     private void PostUiTask(string operation, Func<Task> taskFactory)
