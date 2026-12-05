@@ -19,7 +19,7 @@ public sealed record CameraDeviceInfo(
     string? PersistentId,
     CameraTransport Transport)
 {
-    /// <summary>Stable key used for the ledger and the staging folder (serial, then persistent id, then name).</summary>
+    /// <summary>Stable key used for the staging folder (serial, then persistent id, then name).</summary>
     public string DeviceKey => CameraItemKey.DeviceKey(Serial, PersistentId, Name);
 
     /// <summary>

@@ -97,11 +97,9 @@ public sealed class CameraWorkflowTests
         public string DestinationPath { get; }
         public TestPreferencesStore Preferences { get; }
         public FakeCameraDeviceService Service { get; } = new();
-        public CameraImportLedgerStore LedgerStore { get; private set; } = null!;
         public CameraStagingStore StagingStore { get; private set; } = null!;
         public StorageSessionTracker Sessions { get; private set; } = null!;
 
-        public string LedgerFilePath { get; private set; } = string.Empty;
         public string StagingRootPath { get; private set; } = string.Empty;
 
         public static CameraEnvironment Create()
@@ -113,9 +111,7 @@ public sealed class CameraWorkflowTests
 
         public MainWindowViewModel CreateViewModel()
         {
-            LedgerFilePath = Path.Combine(Root, "camera-import-ledger.json");
             StagingRootPath = Path.Combine(Root, "staging");
-            LedgerStore = new CameraImportLedgerStore(LedgerFilePath);
             StagingStore = new CameraStagingStore(StagingRootPath);
 
             // Staging and destination share one volume, as with the real internal-SSD
@@ -130,7 +126,6 @@ public sealed class CameraWorkflowTests
                 new TestStorageEjectService(),
                 Preferences,
                 Service,
-                LedgerStore,
                 StagingStore);
         }
 

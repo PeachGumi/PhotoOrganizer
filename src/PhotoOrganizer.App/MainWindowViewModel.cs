@@ -17,7 +17,6 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
     private readonly List<string> _pendingCards = [];
     private readonly object _importStartGate = new();
     private readonly ICameraDeviceService _cameraDeviceService = new NullCameraDeviceService();
-    private CameraImportLedgerStore? _cameraLedgerStore;
     private CameraStagingStore? _cameraStagingStore;
 
     private MediaClassifier _classifier;
@@ -87,7 +86,6 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
         IStorageEjectService storageEjectService,
         IAppPreferencesStore preferencesStore,
         ICameraDeviceService? cameraDeviceService = null,
-        CameraImportLedgerStore? cameraLedgerStore = null,
         CameraStagingStore? cameraStagingStore = null)
     {
         _volumeProvider = volumeProvider;
@@ -96,7 +94,6 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
         _storageEjectService = storageEjectService;
         _preferencesStore = preferencesStore;
         _cameraDeviceService = cameraDeviceService ?? new NullCameraDeviceService();
-        _cameraLedgerStore = cameraLedgerStore;
         _cameraStagingStore = cameraStagingStore;
 
         var preferences = _preferencesStore.Load();
