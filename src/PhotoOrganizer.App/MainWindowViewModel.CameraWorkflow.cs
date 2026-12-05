@@ -355,6 +355,28 @@ public sealed partial class MainWindowViewModel
             var stagingStore = ResolveCameraStagingStore();
             var deviceRoot = stagingStore.GetDeviceRoot(deviceKey);
 
+            // Interrupted batch roots are never reused, but staging is only a temporary copy
+            // of camera originals. Import start is the one moment no transfer of this device
+            // can be in flight (this import itself has not created its batch roots yet), so
+            // abandoned residue is swept here instead of filling the internal drive. Cleanup
+            // failure never blocks the import: the free-space check remains the real gate.
+            try
+            {
+                var cleanup = stagingStore.CleanupAbandonedBatches(deviceRoot);
+                if (cleanup.DeletedBatches > 0)
+                {
+                    AppendLog($"ステージング残滓を削除: 中断したバッチ {cleanup.DeletedBatches} 件");
+                }
+                if (cleanup.Failures > 0)
+                {
+                    AppendLog($"警告: ステージング残滓の一部を削除できませんでした ({cleanup.Failures} 件)。場所: {deviceRoot}");
+                }
+            }
+            catch (Exception exception)
+            {
+                AppendLog($"警告: ステージング残滓の削除に失敗しました: {exception.Message}");
+            }
+
             // No original hash is available over USB/MTP, so neither a persistent import
             // ledger nor same-name/same-size staging residue can prove an item was already
             // imported. Both mechanisms are gone: everything supported is transferred every
@@ -453,8 +475,8 @@ public sealed partial class MainWindowViewModel
                 if (!await HasStagingSpaceAsync(deviceRoot, remainingBytes).ConfigureAwait(true))
                 {
                     failed = true;
-                    failureMessage = "ステージング領域の空き容量が不足しています。内蔵ストレージの空きを増やしてからやり直してください。";
-                    AppendLog("カメラ取り込み中止: ステージングの空き容量不足。");
+                    failureMessage = "カメラ転送用の一時領域が不足しています。内蔵ストレージの空きを増やしてからやり直してください。";
+                    AppendLog($"カメラ取り込み中止: ステージングの空き容量不足。転送用一時領域 (必要: 残り {remainingBytes / 1048576} MiB 超): {deviceRoot}");
                     return;
                 }
 
@@ -546,7 +568,7 @@ public sealed partial class MainWindowViewModel
                         break;
                     }
 
-                    if (!stagingStore.TryFinalizePartial(partialPath, plannedItem.StagingPath, item.Size))
+                    if (!stagingStore.TryFinalizePartial(partialPath, plannedItem.StagingPath, item.Size, item.Modified, item.Created))
                     {
                         failed = true;
                         failureMessage = "ステージングへの配置に失敗しました。ステージング領域の状態を確認してください。";

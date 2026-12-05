@@ -92,6 +92,7 @@ public sealed class CameraHelperResilienceTests : IDisposable
         }
         Environment.SetEnvironmentVariable("FAKE_HELPER_BEHAVIOR", null);
         Environment.SetEnvironmentVariable("FAKE_HELPER_CATALOG_PAYLOAD", null);
+        Environment.SetEnvironmentVariable("FAKE_HELPER_CRASH_MARKER", null);
         try { if (Directory.Exists(_directory)) Directory.Delete(_directory, recursive: true); } catch { }
     }
 
@@ -290,6 +291,38 @@ public sealed class CameraHelperResilienceTests : IDisposable
     }
 
     [TestMethod]
+    public async Task RedetectionSuppression_IsConsumedByTheSuppressedArrival()
+    {
+        if (SkipIfUnsupported()) return;
+
+        var marker = Path.Combine(_directory, "twice-add-crashed.marker");
+        Environment.SetEnvironmentVariable("FAKE_HELPER_CRASH_MARKER", marker);
+        using var client = CreateTunedClient("crash-twice-add", maxConsecutiveUnexpectedExits: 30);
+        try
+        {
+            var connected = new List<CameraDeviceInfo>();
+            client.DeviceConnected += info => { lock (connected) connected.Add(info); };
+            client.Start();
+
+            Assert.IsTrue(WaitFor(() => { lock (connected) return connected.Count >= 4; }, 15000),
+                "Expected: initial add, restart re-add (suppressed), plus the same-session enumeration echo.");
+            CameraDeviceInfo second, fourth;
+            lock (connected) { second = connected[1]; fourth = connected[3]; }
+            Assert.IsTrue(second.SuppressAutomaticImport,
+                "The re-announcement caused by the restart itself stays suppressed.");
+            Assert.IsFalse(fourth.SuppressAutomaticImport,
+                "Once one suppressed arrival was delivered, the redetection key is consumed: " +
+                "a camera cannot stay suppressed forever when its physical removal was invisible " +
+                "because the helper was down.");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("FAKE_HELPER_BEHAVIOR", null);
+            Environment.SetEnvironmentVariable("FAKE_HELPER_CRASH_MARKER", null);
+        }
+    }
+
+    [TestMethod]
     public async Task PhysicalRemoveThenReadd_DoesNotSuppress()
     {
         if (SkipIfUnsupported()) return;
@@ -327,6 +360,7 @@ import time
 
 BEHAVIOR = os.environ.get(""FAKE_HELPER_BEHAVIOR"", ""normal"")
 PAYLOAD = os.environ.get(""FAKE_HELPER_CATALOG_PAYLOAD"")  # may be None
+MARKER = os.environ.get(""FAKE_HELPER_CRASH_MARKER"")  # may be None
 DEVICE = {
     ""type"": ""deviceAdded"", ""deviceId"": ""dev-fake-1"", ""name"": ""FAKE CAM"",
     ""serial"": ""SN-FAKE"", ""persistentId"": None, ""transport"": ""usb"",
@@ -352,6 +386,22 @@ def main():
         emit(DEVICE)
         sys.stdout.flush()
         os._exit(3)
+
+    if BEHAVIOR == ""crash-twice-add"":
+        # First run: announce once and die. After the restart the camera is still
+        # physically connected, so the helper re-announces it; enumeration flicker can
+        # surface the same camera twice within one session. The restart artifact
+        # suppression is consumed by the first re-arrival, so the second announcement
+        # of the same camera in the same session must be a genuine arrival again.
+        emit(DEVICE)
+        sys.stdout.flush()
+        if MARKER and not os.path.exists(MARKER):
+            with open(MARKER, ""w"") as handle:
+                handle.write(""crashed"")
+            os._exit(5)
+        time.sleep(0.15)
+        emit(DEVICE)
+        sys.stdout.flush()
 
     emit(DEVICE)
 

@@ -22,9 +22,10 @@ public sealed class SafetyInvariantContractTests
                 var line = lines[index];
                 var lineNumber = index + 1;
 
-                if (line.Contains("Directory.Delete(", StringComparison.Ordinal))
+                if (line.Contains("Directory.Delete(", StringComparison.Ordinal)
+                    && !IsAllowedDirectoryDelete(relative, line))
                 {
-                    violations.Add($"{relative}:{lineNumber}: production Directory.Delete is forbidden");
+                    violations.Add($"{relative}:{lineNumber}: unreviewed Directory.Delete: {line.Trim()}");
                 }
 
                 if (line.Contains("File.Delete(", StringComparison.Ordinal)
@@ -159,9 +160,21 @@ public sealed class SafetyInvariantContractTests
         || (relative == "src/PhotoOrganizer.App/LegacyStartupCleanup.cs"
             && line.Contains("File.Delete(plistPath)", StringComparison.Ordinal))
         // CameraStagingStore deletes only verified staged copies inside the app-owned
-        // staging tree, after path-confinement and regular-file checks.
+        // staging tree, after path-confinement and regular-file checks...
         || (relative == "src/PhotoOrganizer.App/CameraStagingStore.cs"
-            && line.Contains("File.Delete(path)", StringComparison.Ordinal));
+            && line.Contains("File.Delete(path)", StringComparison.Ordinal))
+        // ...and, inside the residue sweep, only regular files it just re-verified as
+        // non-reparse entries while walking a batch root without following links.
+        || (relative == "src/PhotoOrganizer.App/CameraStagingStore.cs"
+            && line.Contains("File.Delete(entry)", StringComparison.Ordinal));
+
+    private static bool IsAllowedDirectoryDelete(string relative, string line) =>
+        // CameraStagingStore removes empty batch-tree directories bottom-up, non-recursively,
+        // after every child entry was verified as a real (non-reparse) filesystem object
+        // confined to the app-owned staging root. recursive: false must stay: a recursive
+        // delete could traverse a symlink planted between the check and the removal.
+        relative == "src/PhotoOrganizer.App/CameraStagingStore.cs"
+        && line.Contains("Directory.Delete(directory, recursive: false)", StringComparison.Ordinal);
 
     private static bool IsAllowedMove(string relative, string line) =>
         (relative == "src/PhotoOrganizer.Core/FileDurability.cs"
