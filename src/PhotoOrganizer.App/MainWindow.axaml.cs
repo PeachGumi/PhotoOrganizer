@@ -125,7 +125,7 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            if (_viewModel is not null) await _viewModel.StartImportAsync();
+            if (_viewModel is not null) await _viewModel.StartSelectedImportAsync();
         }
         catch (OperationCanceledException)
         {
@@ -133,21 +133,6 @@ public sealed partial class MainWindow : Window
         catch (Exception exception)
         {
             ReportUiFailure("取り込み", exception);
-        }
-    }
-
-    private async void CameraImport_Click(object? sender, RoutedEventArgs e)
-    {
-        try
-        {
-            if (_viewModel is not null) await _viewModel.StartCameraImportAsync();
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception exception)
-        {
-            ReportUiFailure("カメラ取り込み", exception);
         }
     }
 
