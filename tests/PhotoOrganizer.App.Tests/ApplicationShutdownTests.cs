@@ -101,6 +101,34 @@ public sealed class ApplicationShutdownTests
         Assert.IsFalse(eventArgs.Cancel, "An idle close must end the application.");
     }
 
+    [TestMethod]
+    public void BusyMainWindowClose_SurfacesVisibleNoticeInWorkflowStatus()
+    {
+        // Closing is silently vetoed otherwise; the status area must tell the user
+        // why the window stayed open (no dialog added).
+        using var viewModel = CreateIdleViewModel();
+        SetPrivateField(viewModel, "_isScanning", true);
+        Assert.IsFalse(viewModel.WorkflowDetail.Contains("取り込み中は閉じられません", StringComparison.Ordinal));
+
+        viewModel.CanCloseWindow();
+
+        StringAssert.Contains(viewModel.WorkflowDetail, "取り込み中は閉じられません");
+    }
+
+    [TestMethod]
+    public void BusyMainWindowClose_NoticeClearsOnceIdle()
+    {
+        using var viewModel = CreateIdleViewModel();
+        SetPrivateField(viewModel, "_isScanning", true);
+        viewModel.CanCloseWindow();
+        Assert.IsTrue(viewModel.WorkflowDetail.Contains("取り込み中は閉じられません", StringComparison.Ordinal));
+
+        SetPrivateField(viewModel, "_isScanning", false);
+
+        Assert.IsFalse(viewModel.WorkflowDetail.Contains("取り込み中は閉じられません", StringComparison.Ordinal),
+            "The notice is only relevant while a scan/import/eject is actually running.");
+    }
+
     private static MainWindowViewModel CreateIdleViewModel()
     {
         var provider = new EmptyVolumeProvider();

@@ -49,6 +49,8 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
     private string _lastImportBasePath = string.Empty;
     private string _completionSummary = string.Empty;
     private string _logText = string.Empty;
+    private string? _settingsCorruptionNotice;
+    private string? _closeBlockedNotice;
     private string _safetyHeadline = "未検証 — 最終確認が完了するまでSDカードを再利用しないでください";
     private string _safetyDetail = "判定対象: JPG/JPEG・設定済みRAW・MOV/MP4。その他の形式は取り込み・判定対象外です。";
     private IBrush _safetyBrush = Brushes.DarkOrange;
@@ -99,7 +101,12 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
         _cameraLedgerStore = cameraLedgerStore;
         _cameraStagingStore = cameraStagingStore;
 
-        var preferences = _preferencesStore.Load();
+        var preferences = _preferencesStore.Load(out var corruptionWarning);
+        if (!string.IsNullOrWhiteSpace(corruptionWarning))
+        {
+            _settingsCorruptionNotice = corruptionWarning;
+        }
+
         _destinationPath = preferences.DestinationPath;
         _rawExtensionsText = string.Join(", ", preferences.RawExtensions);
         _classifier = new MediaClassifier(MediaClassifier.ParseRawExtensions(_rawExtensionsText));
@@ -108,6 +115,11 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
         _storageSessions.VolumeMounted += OnVolumeMounted;
         _storageSessions.VolumeRemoved += OnVolumeRemoved;
         InitializeCameraWorkflow();
+
+        if (_settingsCorruptionNotice is not null)
+        {
+            AppendLog(_settingsCorruptionNotice);
+        }
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -335,6 +347,19 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
     {
         get
         {
+            var detail = ComputeWorkflowDetail();
+            var notices = new List<string>(2);
+            if (!string.IsNullOrWhiteSpace(_settingsCorruptionNotice)) notices.Add(_settingsCorruptionNotice);
+            if (!string.IsNullOrWhiteSpace(_closeBlockedNotice) && IsBusy) notices.Add(_closeBlockedNotice);
+            return notices.Count == 0
+                ? detail
+                : string.Join(Environment.NewLine, notices) + Environment.NewLine + detail;
+        }
+    }
+
+    private string ComputeWorkflowDetail()
+    {
+        {
             if (_isScanning)
             {
                 return "カード全体をスキャンして、対象ファイルとストレージの状態を確認しています。完了までカードを取り外さないでください。";
@@ -446,7 +471,13 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
     public bool CanCloseWindow()
     {
         if (_disposed || !IsBusy) return true;
+
+        // The close is vetoed; without a visible status change the window just
+        // stays open and the user reads it as a frozen app. Show the reason in the
+        // persistent workflow status area instead of adding a dialog.
+        _closeBlockedNotice = "取り込み中は閉じられません。終わるまで待つかキャンセルしてください";
         AppendLog("処理中の通常終了を抑止しました。必要ならキャンセルして処理終了後に閉じてください。");
+        RaiseWorkflowState();
         return false;
     }
 
@@ -724,11 +755,26 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
         if (!_preferencesStore.Save(preferences, out var error) && !string.IsNullOrWhiteSpace(error))
         {
             AppendLog($"設定保存失敗: {error}");
+            return;
+        }
+
+        if (_settingsCorruptionNotice is not null)
+        {
+            // The user re-saved preferences; the backup path was already logged and
+            // the notice has served its purpose, so drop it from the status area.
+            _settingsCorruptionNotice = null;
+            RaiseWorkflowState();
         }
     }
 
     private void RaiseCommandState()
     {
+        if (!IsBusy && _closeBlockedNotice is not null)
+        {
+            // Notice lifecycle: only relevant while the operation is actually running.
+            _closeBlockedNotice = null;
+        }
+
         OnPropertyChanged(nameof(IsBusy));
         OnPropertyChanged(nameof(IsProcessing));
         OnPropertyChanged(nameof(IsEjecting));

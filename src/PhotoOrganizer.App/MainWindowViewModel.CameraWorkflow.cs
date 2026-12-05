@@ -72,7 +72,7 @@ public sealed partial class MainWindowViewModel
 
     private void InitializeCameraWorkflow()
     {
-        var preferences = _preferencesStore.Load();
+        var preferences = _preferencesStore.Load(out _);
         _cameraAutoImport = preferences.EffectiveCameraAutoImport;
         _cameraEventNamePreference = preferences.EffectiveCameraEventName;
         UpdateCameraConnectionText();
@@ -120,7 +120,7 @@ public sealed partial class MainWindowViewModel
         AppendLog($"カメラ接続: {info.Name} (シリアル: {info.Serial ?? "不明"})");
         RaiseCameraCommandState();
 
-        var preferences = _preferencesStore.Load();
+        var preferences = _preferencesStore.Load(out _);
         if (!preferences.EffectiveCameraAutoImport) return;
         if (info.SuppressAutomaticImport)
         {
@@ -221,7 +221,7 @@ public sealed partial class MainWindowViewModel
         if (string.IsNullOrWhiteSpace(DestinationPath)) return;
 
         var device = _connectedCameras[0];
-        var preferences = _preferencesStore.Load();
+        var preferences = _preferencesStore.Load(out _);
         var eventName = !string.IsNullOrWhiteSpace(EventName)
             ? EventName.Trim()
             : preferences.EffectiveCameraEventName;
@@ -248,7 +248,7 @@ public sealed partial class MainWindowViewModel
                     continue;
                 }
 
-                var preferences = _preferencesStore.Load();
+                var preferences = _preferencesStore.Load(out _);
                 if (!preferences.EffectiveCameraAutoImport)
                 {
                     _pendingCameraAutoImports.Clear();
