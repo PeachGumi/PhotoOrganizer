@@ -97,6 +97,7 @@ public sealed class CameraWorkflowTests
         public FakeCameraDeviceService Service { get; } = new();
         public CameraStagingStore StagingStore { get; private set; } = null!;
         public StorageSessionTracker Sessions { get; private set; } = null!;
+        internal FakeVolumeProvider VolumeProvider { get; private set; } = null!;
 
         public string StagingRootPath { get; private set; } = string.Empty;
 
@@ -115,6 +116,7 @@ public sealed class CameraWorkflowTests
             // Staging and destination share one volume, as with the real internal-SSD
             // staging folder and a local destination library.
             var provider = new FakeVolumeProvider(Root);
+            VolumeProvider = provider;
             Sessions = new StorageSessionTracker(provider);
             var roots = new CameraCardRootResolver(provider);
             return new MainWindowViewModel(
@@ -151,7 +153,7 @@ public sealed class CameraWorkflowTests
                 throw new NotSupportedException();
         }
 
-        private sealed class FakeVolumeProvider : IStorageVolumeProvider
+        internal sealed class FakeVolumeProvider : IStorageVolumeProvider
         {
             private readonly string _destinationRoot;
 
@@ -160,12 +162,24 @@ public sealed class CameraWorkflowTests
                 _destinationRoot = PathSafety.Normalize(destinationRoot);
             }
 
+            /// <summary>Thread ids of every GetMountedVolumes call, for the UI-thread offload probe.</summary>
+            public List<int> GetMountedVolumesThreadIds { get; } = [];
+            private readonly object _threadIdLock = new();
+
+            public int[] SnapshotThreadIds()
+            {
+                lock (_threadIdLock) return GetMountedVolumesThreadIds.ToArray();
+            }
+
             public StringComparison PathComparison => OperatingSystem.IsWindows()
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
 
-            public IReadOnlyList<MountedVolumeInfo> GetMountedVolumes() =>
-                [new MountedVolumeInfo(_destinationRoot, "test-volume", true, false, "test-device")];
+            public IReadOnlyList<MountedVolumeInfo> GetMountedVolumes()
+            {
+                lock (_threadIdLock) GetMountedVolumesThreadIds.Add(Environment.CurrentManagedThreadId);
+                return [new MountedVolumeInfo(_destinationRoot, "test-volume", true, false, "test-device")];
+            }
 
             public MountedVolumeInfo? ResolveVolumeForPath(string path)
             {
@@ -622,6 +636,77 @@ public sealed class CameraWorkflowTests
         StringAssert.Contains(viewModel.CameraDetailText, "不正 1 件");
         Assert.IsFalse(viewModel.CameraDetailText.Contains("取り込み済み"));
     });
+
+    [TestMethod]
+    public async Task CameraImport_CoordinatorImportRunsOffTheCallerThread() => await RunCoreDependentTest(async environment =>
+    {
+        // Regression for the live UI freeze: ImportCoordinator.ImportAsync runs a
+        // synchronous destination-library scan (DestinationFileIndexer.Build, minutes on
+        // a NAS, blocking in Task.WaitAll) before its first await. In the real app every
+        // ConfigureAwait(true) continuation of the camera workflow lands back on the UI
+        // thread, so invoking ImportAsync inline ran that scan on the UI thread and froze
+        // the app. The call must be offloaded exactly like the SD card path: no part of
+        // the coordinator import may run on the caller thread. The scan thread is
+        // observable through GetMountedVolumes, which the scan's volume guard invokes
+        // synchronously. A pumping single-threaded synchronization context reproduces the
+        // UI thread's continuation marshalling.
+        using var viewModel = environment.CreateViewModel();
+        environment.Service.SetCatalog([CameraEnvironment.Item("it-1", "IMG_0001.JPG", 64)]);
+        viewModel.EventName = "テスト撮影";
+        var callerThreadId = Environment.CurrentManagedThreadId;
+        var baselineThreadIds = environment.VolumeProvider.SnapshotThreadIds().Length;
+
+        var context = new PumpingSynchronizationContext();
+        var previousContext = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(context);
+        Task importTask;
+        try
+        {
+            viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+            importTask = viewModel.StartCameraImportAsync();
+
+            var deadline = DateTime.Now.AddSeconds(30);
+            while (!importTask.IsCompleted && DateTime.Now < deadline)
+            {
+                context.PumpOne(TimeSpan.FromMilliseconds(250));
+            }
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previousContext);
+        }
+
+        Assert.IsTrue(importTask.IsCompleted,
+            "The import did not finish within the deadline while pumping the caller thread.");
+        await importTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var threadIds = environment.VolumeProvider.SnapshotThreadIds();
+        var importTimeCalls = threadIds.Skip(baselineThreadIds).ToArray();
+        Assert.IsTrue(importTimeCalls.Length > 0,
+            "The coordinator import must consult the volume provider at least once.");
+        Assert.IsFalse(importTimeCalls.Contains(callerThreadId),
+            "ImportCoordinator.ImportAsync (including its minutes-long synchronous destination scan) " +
+            "must run off the StartCameraImportAsync caller thread; the SD path already offloads it with Task.Run.");
+    });
+
+    /// <summary>
+    /// Minimal single-threaded synchronization context that mimics the Avalonia UI
+    /// thread: Post callbacks queue up and run only while the owning thread pumps.
+    /// </summary>
+    private sealed class PumpingSynchronizationContext : SynchronizationContext
+    {
+        private readonly System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback Callback, object? State)> _queue = [];
+
+        public override void Post(SendOrPostCallback d, object? state) => _queue.Add((d, state));
+
+        public void PumpOne(TimeSpan timeout)
+        {
+            if (_queue.TryTake(out var work, timeout))
+            {
+                work.Callback(work.State);
+            }
+        }
+    }
 
     private static async Task RunCoreDependentTest(Func<CameraEnvironment, Task> body)
     {

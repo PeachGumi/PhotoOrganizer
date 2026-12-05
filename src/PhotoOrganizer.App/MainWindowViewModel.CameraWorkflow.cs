@@ -278,7 +278,9 @@ public sealed partial class MainWindowViewModel
             // failure never blocks the import: the free-space check remains the real gate.
             try
             {
-                var cleanup = stagingStore.CleanupAbandonedBatches(deviceRoot);
+                var cleanup = await Task.Run(
+                    () => stagingStore.CleanupAbandonedBatches(deviceRoot),
+                    importCancellation.Token).ConfigureAwait(true);
                 if (cleanup.DeletedBatches > 0)
                 {
                     AppendLog($"ステージング残滓を削除: 中断したバッチ {cleanup.DeletedBatches} 件");
@@ -546,11 +548,16 @@ public sealed partial class MainWindowViewModel
                 ImportRunResult result;
                 try
                 {
-                    result = await _coordinator.ImportAsync(
-                        session,
-                        destination,
-                        eventName,
-                        progress,
+                    // The coordinator import starts with a synchronous destination-library scan
+                    // (minutes on a NAS) before its first await. It must run off the UI thread,
+                    // exactly like the SD card import path.
+                    result = await Task.Run(
+                        () => _coordinator.ImportAsync(
+                            session,
+                            destination,
+                            eventName,
+                            progress,
+                            importCancellation.Token),
                         importCancellation.Token).ConfigureAwait(true);
                 }
                 catch (OperationCanceledException) { throw; }
@@ -577,12 +584,12 @@ public sealed partial class MainWindowViewModel
                     return;
                 }
 
-                foreach (var file in session.Files)
+                var deleteFailures = await Task.Run(
+                    () => session.Files.Where(file => !stagingStore.TryDeleteStagedFile(file)).ToArray(),
+                    importCancellation.Token).ConfigureAwait(true);
+                foreach (var file in deleteFailures)
                 {
-                    if (!stagingStore.TryDeleteStagedFile(file))
-                    {
-                        AppendLog($"警告: 検証済みファイルをステージングから削除できませんでした: {file}");
-                    }
+                    AppendLog($"警告: 検証済みファイルをステージングから削除できませんでした: {file}");
                 }
             }
 
