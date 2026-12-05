@@ -24,17 +24,13 @@ A workflow success is necessary but not sufficient for a production-ready Photo 
 - [ ] macOS arm64 DMG opens and app launches on Apple Silicon with Gatekeeper enabled.
 - [ ] macOS x64 DMG opens and app launches on Intel macOS when hardware is available.
 - [ ] macOS Finder and Dock show the Photo Organizer product icon from the signed app bundle rather than a generic application icon.
-- [ ] Windows shows a usable tray icon/menu and macOS shows a usable menu-bar item/menu.
-- [ ] Closing the main window while idle hides it but leaves camera-card monitoring active.
-- [ ] Tray/menu-bar `Photo Organizerを表示` restores and activates the workflow window.
-- [ ] Tray/menu-bar `終了` terminates the application while idle.
-- [ ] During an active import, normal window close, tray/menu-bar Quit, and platform graceful quit requests do not interrupt the import.
-- [ ] Enabling `バックグラウンド（トレイ/メニューバー）から開始` causes the next ordinary launch to start resident without flashing the main window.
-- [ ] Launching with `--background` also starts resident without flashing the main window.
-- [ ] An already-mounted or newly inserted valid camera card while resident automatically brings the workflow window forward.
-- [ ] Disabling background start causes the next ordinary launch to show the main window.
-- [ ] Login-startup enable/disable survives a real logout/login cycle on each tested platform.
-- [ ] When login auto-start and background start are both enabled, the registered startup command launches with `--background`; disabling background start rewrites the registration without the flag.
+- [ ] Launching the app always shows the main window; there is no tray/menu-bar resident mode.
+- [ ] Closing the main window while idle terminates the application.
+- [ ] Quit via the application menu / Cmd+Q / Dock terminates the application while idle.
+- [ ] During an active import, normal window close and platform graceful quit requests do not interrupt the import; idle quit after the import finishes works normally.
+- [ ] OS restart/logout is not blocked while the app is idle.
+- [ ] An already-mounted or newly inserted valid camera card while the app is running automatically brings the workflow window forward.
+- [ ] A legacy login-startup registration (Windows Run value or macOS LaunchAgent from an older version) is removed on first launch after upgrade; unrelated startup entries are untouched.
 - [ ] Application restart always returns SD reuse safety to an unverified state; a previous green state is never restored from settings.
 
 ## Real camera-card data safety

@@ -154,7 +154,9 @@ public sealed class SafetyInvariantContractTests
             && line.Contains("File.Delete(temporaryPath)", StringComparison.Ordinal))
         || (relative == "src/PhotoOrganizer.App/JsonSettingsFile.cs"
             && line.Contains("File.Delete(temporary)", StringComparison.Ordinal))
-        || (relative == "src/PhotoOrganizer.App/StartupRegistrationService.cs"
+        // LegacyStartupCleanup only deletes the app's own LaunchAgent plist after
+        // verifying its ProgramArguments, and only while cleaning up a retired feature.
+        || (relative == "src/PhotoOrganizer.App/LegacyStartupCleanup.cs"
             && line.Contains("File.Delete(plistPath)", StringComparison.Ordinal))
         // CameraStagingStore deletes only verified staged copies inside the app-owned
         // staging tree, after path-confinement and regular-file checks.
@@ -166,8 +168,6 @@ public sealed class SafetyInvariantContractTests
          && line.Contains("File.Move(temporaryPath, finalPath, overwrite: false)", StringComparison.Ordinal))
         || (relative == "src/PhotoOrganizer.App/JsonSettingsFile.cs"
             && line.Contains("File.Move(temporary, path, overwrite: true)", StringComparison.Ordinal))
-        || (relative == "src/PhotoOrganizer.App/StartupRegistrationService.cs"
-            && line.Contains("File.Move(temporary, plistPath, overwrite: true)", StringComparison.Ordinal))
         // CameraStagingStore promotes a verified download to its final staging name
         // without overwriting; an occupied final name fails the transfer instead of
         // being reused, deleted, or overwritten.

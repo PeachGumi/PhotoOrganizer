@@ -12,12 +12,10 @@ public sealed partial class App : Application
 {
     private StorageMonitor? _storageMonitor;
     private CameraHelperClient? _cameraHelperClient;
-    private IClassicDesktopStyleApplicationLifetime? _desktop;
     private MainWindow? _mainWindow;
     private SettingsWindow? _settingsWindow;
     private DiagnosticsWindow? _diagnosticsWindow;
     private MainWindowViewModel? _viewModel;
-    private bool _explicitQuitRequested;
 
     public PlatformStorageVolumeProvider StorageProvider { get; } = new();
     public StorageSessionTracker StorageSessions { get; }
@@ -38,8 +36,9 @@ public sealed partial class App : Application
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            _desktop = desktop;
-            desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            desktop.ShutdownMode = ShutdownMode.OnMainWindowClose;
+
+            LegacyStartupCleanup.RemoveLegacyStartupEntries();
 
             MainWindowViewModel.DestinationHashStorePath = JsonSettingsFile.GetPath("destination-hashes.json");
             CameraHelperClient? cameraHelper = null;
@@ -65,16 +64,7 @@ public sealed partial class App : Application
             _viewModel.RequestShowWindow += ShowMainWindow;
 
             _mainWindow = new MainWindow(_viewModel);
-
-            var backgroundPreferences = new BackgroundPreferencesStore().Load();
-            var requestedBackground = (desktop.Args ?? [])
-                .Any(argument => string.Equals(argument, "--background", StringComparison.OrdinalIgnoreCase));
-            var startHidden = requestedBackground || backgroundPreferences.StartInBackground;
-
-            if (!startHidden)
-            {
-                desktop.MainWindow = _mainWindow;
-            }
+            desktop.MainWindow = _mainWindow;
 
             desktop.ShutdownRequested += OnShutdownRequested;
             desktop.Exit += OnExit;
@@ -93,7 +83,7 @@ public sealed partial class App : Application
                 Trace.WriteLine($"Photo Organizer camera helper start failed: {exception}");
             }
 
-            // Initial card discovery must also run when the application starts hidden.
+            // Initial card discovery scans already-mounted volumes at startup.
             // A detected camera card will request that the workflow window be shown.
             var viewModel = _viewModel;
             Dispatcher.UIThread.Post(() => _ = ObserveBackgroundTaskAsync(viewModel.InitializeAsync()));
@@ -101,14 +91,6 @@ public sealed partial class App : Application
 
         base.OnFrameworkInitializationCompleted();
     }
-
-    private void TrayIcon_Clicked(object? sender, EventArgs e) => ShowMainWindow();
-
-    private void ShowWindowMenu_Click(object? sender, EventArgs e) => ShowMainWindow();
-
-    private void SettingsMenu_Click(object? sender, EventArgs e) => ShowSettingsWindow();
-
-    private void DiagnosticsMenu_Click(object? sender, EventArgs e) => ShowDiagnosticsWindow();
 
     internal void ShowSettingsWindow()
     {
@@ -132,8 +114,6 @@ public sealed partial class App : Application
         ShowUtilityWindow(_diagnosticsWindow);
     }
 
-    private void QuitMenu_Click(object? sender, EventArgs e) => RequestQuit();
-
     private static void ShowUtilityWindow(Window window)
     {
         if (!window.IsVisible) window.Show();
@@ -143,40 +123,15 @@ public sealed partial class App : Application
 
     private void ShowMainWindow()
     {
-        if (_desktop is null || _mainWindow is null) return;
-
-        if (_desktop.MainWindow is null)
-        {
-            _desktop.MainWindow = _mainWindow;
-        }
+        if (_mainWindow is null) return;
 
         if (!_mainWindow.IsVisible) _mainWindow.Show();
         _mainWindow.WindowState = WindowState.Normal;
         _mainWindow.Activate();
     }
 
-    private void RequestQuit()
-    {
-        if (_desktop is null) return;
-
-        if (_viewModel?.IsBusy == true)
-        {
-            _viewModel.CanCloseWindow();
-            ShowMainWindow();
-            return;
-        }
-
-        _explicitQuitRequested = true;
-        _settingsWindow?.Close();
-        _diagnosticsWindow?.Close();
-        _mainWindow?.AllowExplicitClose();
-        _desktop.Shutdown();
-    }
-
     private void OnShutdownRequested(object? sender, ShutdownRequestedEventArgs e)
     {
-        if (_explicitQuitRequested) return;
-
         // Avalonia passes the shutdown reason to Closing. Do not latch it:
         // another window can still cancel shutdown and leave this one alive.
         if (_viewModel?.IsBusy != true) return;

@@ -5,8 +5,8 @@
         x:DataType="vm:MainWindowViewModel"
         Title="Photo Organizer 設定"
         Icon="/Assets/photo-organizer-icon.ico"
-        Width="500" Height="470"
-        MinWidth="460" MinHeight="450"
+        Width="500" Height="400"
+        MinWidth="460" MinHeight="380"
         CanResize="False"
         WindowStartupLocation="CenterScreen"
         RequestedThemeVariant="Dark"
@@ -87,23 +87,6 @@
                      Classes="caption" TextWrapping="Wrap" />
         </StackPanel>
 
-        <Border Height="1" Background="#2B3939" />
-
-        <StackPanel Spacing="6">
-          <TextBlock Text="起動" Classes="section"
-                     AutomationProperties.HeadingLevel="2" />
-          <CheckBox Content="ログイン時に自動起動"
-                    IsChecked="{Binding AutoStart, Mode=TwoWay}"
-                    IsEnabled="{Binding AutoStartSupported}"
-                    TabIndex="1" />
-          <CheckBox x:Name="StartInBackgroundCheckBox"
-                    Content="起動時はメニューバーに常駐"
-                    TabIndex="2" />
-          <TextBlock x:Name="BackgroundSettingStatus"
-                     Margin="24,-1,0,0"
-                     Classes="caption" TextWrapping="Wrap"
-                     AutomationProperties.LiveSetting="Polite" />
-        </StackPanel>
       </StackPanel>
     </Border>
   </Grid>

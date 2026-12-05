@@ -11,7 +11,6 @@ namespace PhotoOrganizer.App;
 public sealed partial class MainWindow : Window
 {
     private readonly MainWindowViewModel? _viewModel;
-    private bool _allowExplicitClose;
 
     public MainWindow()
     {
@@ -30,22 +29,23 @@ public sealed partial class MainWindow : Window
 
     private void OnClosing(object? sender, WindowClosingEventArgs e)
     {
-        if (_allowExplicitClose || e.CloseReason is WindowCloseReason.OSShutdown or WindowCloseReason.ApplicationShutdown)
+        // OS shutdown/restart is never blocked here; the application-level shutdown
+        // guard still prevents interrupting an active scan/import.
+        if (e.CloseReason is WindowCloseReason.OSShutdown or WindowCloseReason.ApplicationShutdown)
         {
             return;
         }
 
+        // Closing the main window ends the application. While a scan/import/eject is
+        // running the close is cancelled instead so the user confirms after it finishes.
+        if (_viewModel is null || _viewModel.CanCloseWindow()) return;
         e.Cancel = true;
-        if (_viewModel is not null && !_viewModel.CanCloseWindow()) return;
-        Hide();
     }
 
     private void OnClosed(object? sender, EventArgs e)
     {
         if (_viewModel is not null) _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
     }
-
-    internal void AllowExplicitClose() => _allowExplicitClose = true;
 
     private void Settings_Click(object? sender, RoutedEventArgs e)
     {
