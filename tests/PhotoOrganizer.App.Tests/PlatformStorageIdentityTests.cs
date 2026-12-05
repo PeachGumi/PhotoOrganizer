@@ -147,6 +147,152 @@ public sealed class PlatformStorageIdentityTests
         }
     }
 
+    [System.Runtime.Versioning.SupportedOSPlatform("macos")]
+    [TestMethod]
+    public void NetworkVolumes_AreEnumeratedWithServerShareIdentity()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            Assert.Inconclusive("Network-volume enumeration is macOS-specific.");
+            return;
+        }
+
+        var provider = new PlatformStorageVolumeProvider();
+        var mounts = MacStorageIdentityReader.EnumerateMounts()
+            .Where(m => MacNetworkVolumeIdentity.IsNetworkFileSystemType(m.FileSystemType))
+            .ToList();
+        if (mounts.Count == 0)
+        {
+            Assert.Inconclusive("No network filesystem is currently mounted on this machine.");
+            return;
+        }
+
+        var snapshot = provider.GetMountedVolumes();
+        foreach (var mount in mounts)
+        {
+            var volume = snapshot.SingleOrDefault(v =>
+                string.Equals(PathSafety.Normalize(v.RootPath), PathSafety.Normalize(mount.MountPoint), StringComparison.Ordinal));
+            Assert.IsNotNull(volume,
+                $"Network mount {mount.MountPoint} ({mount.FileSystemType}) must be enumerated.");
+            StringAssert.StartsWith(volume.Fingerprint, "mac-network-volume:");
+            StringAssert.StartsWith(volume.PhysicalDeviceFingerprint!, "mac-network-share:");
+            Assert.IsFalse(volume.Fingerprint.Contains('@'),
+                "Credentials must never enter the fingerprint: " + volume.Fingerprint);
+            Assert.IsFalse(volume.PhysicalDeviceFingerprint!.Contains('@'),
+                "Credentials must never enter the physical fingerprint: " + volume.PhysicalDeviceFingerprint);
+            Assert.IsFalse(volume.IsSystem);
+        }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("macos")]
+    [TestMethod]
+    public void NetworkDestination_CaptureUsesShareIdentityNotRootVolume()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            Assert.Inconclusive("Network-volume capture is macOS-specific.");
+            return;
+        }
+
+        var provider = new PlatformStorageVolumeProvider();
+        var mount = MacStorageIdentityReader.EnumerateMounts()
+            .FirstOrDefault(m => MacNetworkVolumeIdentity.IsNetworkFileSystemType(m.FileSystemType)
+                && m.MountPoint.StartsWith("/Volumes/", StringComparison.Ordinal));
+        if (mount is null)
+        {
+            Assert.Inconclusive("No network filesystem is mounted below /Volumes on this machine.");
+            return;
+        }
+
+        var tracker = new StorageSessionTracker(provider);
+        var destination = Path.Combine(mount.MountPoint, "Photos");
+        if (!Directory.Exists(destination)) destination = mount.MountPoint;
+
+        var networkIdentity = tracker.Capture(destination);
+        var rootIdentity = tracker.Capture("/");
+
+        Assert.IsNotNull(networkIdentity, $"Capture for {destination} must succeed.");
+        Assert.AreEqual(PathSafety.Normalize(mount.MountPoint), networkIdentity.RootPath);
+        StringAssert.StartsWith(networkIdentity.PhysicalDeviceFingerprint, "mac-network-share:");
+        Assert.IsNotNull(rootIdentity);
+        Assert.AreNotEqual(rootIdentity.Fingerprint, networkIdentity.Fingerprint,
+            "The network share must not inherit the internal root volume identity.");
+        Assert.AreNotEqual(rootIdentity.PhysicalDeviceFingerprint, networkIdentity.PhysicalDeviceFingerprint,
+            "A network share must never share the SD/system physical-device fingerprint.");
+    }
+
+    [TestMethod]
+    public void NetworkVolumeUnmounted_SessionIsInvalidated()
+    {
+        var temp = CreateTemporaryDirectoryHandle();
+        try
+        {
+            var root = Path.Combine(temp, "nas-mount");
+            var provider = new MutableNetworkProvider(root);
+            var tracker = new StorageSessionTracker(provider);
+
+            var identity = tracker.Capture(root);
+            Assert.IsNotNull(identity);
+
+            provider.Mounted = false;
+            tracker.Refresh();
+
+            Assert.IsFalse(tracker.Matches(identity, root),
+                "Unmounting the share must invalidate the session (destination-removal detection).");
+
+            provider.Mounted = true;
+            tracker.Refresh();
+
+            var remounted = tracker.Capture(root);
+            Assert.IsNotNull(remounted);
+            Assert.AreNotEqual(identity.SessionId, remounted.SessionId,
+                "A remount must create a fresh session even with the identical share fingerprint.");
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    private sealed class MutableNetworkProvider : IStorageVolumeProvider
+    {
+        private readonly string _root;
+
+        public MutableNetworkProvider(string root)
+        {
+            _root = PathSafety.Normalize(root);
+        }
+
+        public bool Mounted { get; set; } = true;
+        public StringComparison PathComparison => OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        public IReadOnlyList<MountedVolumeInfo> GetMountedVolumes()
+        {
+            if (!Mounted) return [];
+            return [new MountedVolumeInfo(
+                _root,
+                "mac-network-volume:smbfs:server/share",
+                false,
+                false,
+                "mac-network-share:smbfs:server/share")];
+        }
+
+        public MountedVolumeInfo? ResolveVolumeForPath(string path) =>
+            GetMountedVolumes()
+                .Where(volume => PathSafety.IsSameOrDescendant(path, volume.RootPath, PathComparison))
+                .OrderByDescending(volume => volume.RootPath.Length)
+                .FirstOrDefault();
+    }
+
+    private static string CreateTemporaryDirectoryHandle()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "PhotoOrganizer-AppTests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(path);
+        return path;
+    }
+
     private static string GetSystemVolumePath() => OperatingSystem.IsWindows()
         ? Path.GetPathRoot(Environment.SystemDirectory)!
         : "/";

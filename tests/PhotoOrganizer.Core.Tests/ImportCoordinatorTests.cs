@@ -379,6 +379,36 @@ public sealed class ImportCoordinatorTests
         public void Report(ImportProgress value) => callback(value);
     }
 
+
+    [TestMethod]
+    public async Task NetworkShareDestination_IsNotBlockedByMissingPhysicalDeviceIdentity()
+    {
+        using var env = TestEnvironment.Create();
+        var source = env.AddCameraFile("DCIM/DSC_0001.jpg", "camera-data", new DateTime(2026, 4, 6));
+        var nasRoot = Path.Combine(env.DestinationRoot, "nas-share");
+        Directory.CreateDirectory(nasRoot);
+        env.Provider.AddVolume(new MutableVolume(
+            nasRoot,
+            "mac-network-volume:smbfs:nas.local/home",
+            true,
+            false,
+            true,
+            // A network share cannot prove a backing device, but its share-level
+            // identity must satisfy the destination checks: non-empty, and never
+            // equal to any physical drive fingerprint (mac-whole-disk / windows-physical-disk).
+            "mac-network-share:smbfs:nas.local/home"));
+        var coordinator = env.CreateCoordinator();
+        var scan = coordinator.ScanCard(env.CardRoot);
+        Assert.IsTrue(scan.IsReady, scan.Message);
+
+        var result = await coordinator.ImportAsync(scan.Session!, nasRoot, "Event");
+
+        Assert.IsTrue(result.IsSafeToReuse,
+            $"Network share destinations must not be blocked: {result.Message}");
+        Assert.AreEqual(1, result.Summary.Copied);
+        Assert.AreEqual("camera-data", File.ReadAllText(source));
+    }
+
     private sealed class TestEnvironment : IDisposable
     {
         private readonly string _root;
@@ -454,6 +484,9 @@ public sealed class ImportCoordinatorTests
                 .Select(v => v with { RootPath = PathSafety.Normalize(v.RootPath) })
                 .ToList();
         }
+
+        public void AddVolume(MutableVolume volume) =>
+            _volumes.Add(volume with { RootPath = PathSafety.Normalize(volume.RootPath) });
 
         public StringComparison PathComparison => OperatingSystem.IsWindows()
             ? StringComparison.OrdinalIgnoreCase

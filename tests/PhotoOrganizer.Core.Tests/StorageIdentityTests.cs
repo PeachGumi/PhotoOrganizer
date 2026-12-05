@@ -210,6 +210,101 @@ public sealed class StorageIdentityTests
         Assert.IsNull(resolver.Resolve(temp.Path));
     }
 
+
+    [TestMethod]
+    public void Capture_PathUnderVolumesResolvingToRoot_FailsClosed()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            Assert.Inconclusive("The /Volumes misattribution guard is macOS-specific.");
+            return;
+        }
+
+        using var temp = new TempDirectory();
+        var provider = new FakeProvider("/", "root-volume");
+        var tracker = new StorageSessionTracker(provider);
+
+        // A path below an unmounted /Volumes entry must not inherit the identity
+        // of the internal root volume. Before the guard this resolved to "/".
+        Assert.IsNull(tracker.Capture($"/Volumes/PhotoOrganizer-unmounted-{Guid.NewGuid():N}/Photos"));
+        Assert.IsNotNull(tracker.Capture("/"),
+            "The root volume itself must still resolve to its own identity.");
+    }
+
+    [TestMethod]
+    public void Capture_PathUnderMountedVolumesEntry_ResolvesToThatVolume()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            Assert.Inconclusive("The /Volumes misattribution guard is macOS-specific.");
+            return;
+        }
+
+        using var temp = new TempDirectory();
+        var provider = new PairVolumeProvider(
+            "/",
+            "root-volume",
+            "/Volumes/PhotoOrganizerTestCard",
+            "card-volume");
+        var tracker = new StorageSessionTracker(provider);
+
+        var identity = tracker.Capture("/Volumes/PhotoOrganizerTestCard/DCIM");
+
+        Assert.IsNotNull(identity);
+        Assert.AreEqual("/Volumes/PhotoOrganizerTestCard", identity.RootPath);
+        Assert.AreEqual("card-volume", identity.Fingerprint);
+    }
+
+    [TestMethod]
+    public void MatchesPair_PathUnderUnmountedVolumesEntry_FailsClosed()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            Assert.Inconclusive("The /Volumes misattribution guard is macOS-specific.");
+            return;
+        }
+
+        using var temp = new TempDirectory();
+        var provider = new FakeProvider("/", "root-volume");
+        var tracker = new StorageSessionTracker(provider);
+        var rootIdentity = tracker.Capture("/")!;
+        var unmounted = $"/Volumes/PhotoOrganizer-unmounted-{Guid.NewGuid():N}/Photos";
+
+        Assert.IsFalse(tracker.MatchesPair(rootIdentity, "/", rootIdentity, unmounted));
+        Assert.IsTrue(tracker.MatchesPair(rootIdentity, "/", rootIdentity, "/"),
+            "Legitimate root paths must not be rejected by the guard.");
+    }
+
+
+    [TestMethod]
+    public void Capture_NetworkSharePathWithDifferentCase_ResolvesToShare()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            Assert.Inconclusive("Case-folded network-share resolution is macOS-specific.");
+            return;
+        }
+
+        using var temp = new TempDirectory();
+        // The kernel mount point keeps the case used at mount time (/Volumes/home),
+        // but a case-insensitive network filesystem resolves /Volumes/Home to the
+        // same share. Resolution must follow filesystem semantics, not byte equality.
+        var provider = new PairVolumeProvider(
+            "/",
+            "root-volume",
+            "/Volumes/home",
+            "mac-network-volume:smbfs:nas.local/home",
+            "mac-network-share:smbfs:nas.local/home");
+        var tracker = new StorageSessionTracker(provider);
+
+        var identity = tracker.Capture("/Volumes/Home/Photos/2026");
+
+        Assert.IsNotNull(identity, "The case-insensitive share path must resolve to the network volume.");
+        Assert.AreEqual("/Volumes/home", identity.RootPath);
+        Assert.AreEqual("mac-network-volume:smbfs:nas.local/home", identity.Fingerprint);
+        Assert.AreEqual("mac-network-share:smbfs:nas.local/home", identity.PhysicalDeviceFingerprint);
+    }
+
     private sealed class FakeProvider : IStorageVolumeProvider
     {
         private readonly string _root;
@@ -301,6 +396,47 @@ public sealed class StorageIdentityTests
                 .OrderByDescending(volume => volume.RootPath.Length)
                 .FirstOrDefault();
         }
+    }
+
+
+    private sealed class PairVolumeProvider : IStorageVolumeProvider
+    {
+        private readonly string _firstRoot;
+        private readonly string _firstFingerprint;
+        private readonly string _secondRoot;
+        private readonly string _secondFingerprint;
+
+        private readonly string? _secondPhysical;
+
+        public PairVolumeProvider(string firstRoot, string firstFingerprint, string secondRoot, string secondFingerprint)
+            : this(firstRoot, firstFingerprint, secondRoot, secondFingerprint, "physical-card")
+        {
+        }
+
+        public PairVolumeProvider(string firstRoot, string firstFingerprint, string secondRoot, string secondFingerprint, string? secondPhysical)
+        {
+            _firstRoot = firstRoot;
+            _firstFingerprint = firstFingerprint;
+            _secondRoot = secondRoot;
+            _secondFingerprint = secondFingerprint;
+            _secondPhysical = secondPhysical;
+        }
+
+        public StringComparison PathComparison => OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        public IReadOnlyList<MountedVolumeInfo> GetMountedVolumes() =>
+        [
+            new MountedVolumeInfo(_firstRoot, _firstFingerprint, false, true, "physical-root"),
+            new MountedVolumeInfo(_secondRoot, _secondFingerprint, true, false, _secondPhysical)
+        ];
+
+        public MountedVolumeInfo? ResolveVolumeForPath(string path) =>
+            GetMountedVolumes()
+                .Where(volume => PathSafety.IsSameOrDescendant(path, volume.RootPath, PathComparison))
+                .OrderByDescending(volume => volume.RootPath.Length)
+                .FirstOrDefault();
     }
 
     private sealed class TempDirectory : IDisposable

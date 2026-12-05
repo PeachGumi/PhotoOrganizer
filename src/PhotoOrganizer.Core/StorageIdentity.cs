@@ -147,10 +147,7 @@ public sealed class StorageSessionTracker
         // the process-local sessions. This avoids both a second expensive platform
         // enumeration and a split-brain result from two different mount snapshots.
         var mounted = RefreshAndGetSnapshot();
-        var volume = mounted.Values
-            .Where(v => PathSafety.IsSameOrDescendant(normalizedPath, v.RootPath, _provider.PathComparison))
-            .OrderByDescending(v => v.RootPath.Length)
-            .FirstOrDefault();
+        var volume = ResolveVolumeFromSnapshot(mounted, normalizedPath);
         if (volume is null || string.IsNullOrWhiteSpace(volume.Fingerprint)) return null;
 
         var root = volume.RootPath;
@@ -214,10 +211,7 @@ public sealed class StorageSessionTracker
         IReadOnlyDictionary<string, MountedVolumeInfo> mounted,
         string normalizedPath)
     {
-        var volume = mounted.Values
-            .Where(v => PathSafety.IsSameOrDescendant(normalizedPath, v.RootPath, _provider.PathComparison))
-            .OrderByDescending(v => v.RootPath.Length)
-            .FirstOrDefault();
+        var volume = ResolveVolumeFromSnapshot(mounted, normalizedPath);
         if (volume is null || string.IsNullOrWhiteSpace(volume.Fingerprint)) return null;
 
         var root = volume.RootPath;
@@ -240,6 +234,41 @@ public sealed class StorageSessionTracker
                 entry.PhysicalDeviceFingerprint);
         }
     }
+
+    private MountedVolumeInfo? ResolveVolumeFromSnapshot(
+        IReadOnlyDictionary<string, MountedVolumeInfo> mounted,
+        string normalizedPath)
+    {
+        var volume = mounted.Values
+            .Where(v => PathSafety.IsSameOrDescendant(normalizedPath, v.RootPath, ResolutionComparison(v)))
+            .OrderByDescending(v => v.RootPath.Length)
+            .FirstOrDefault();
+
+        // macOS mounts external media below /Volumes. When a path there does not
+        // resolve to any /Volumes mount (the share or card is gone, or enumeration
+        // missed it), falling through to the root volume would hand the internal
+        // drive's identity to storage the proof says nothing about. Fail closed.
+        if (OperatingSystem.IsMacOS()
+            && volume is not null
+            && string.Equals(volume.RootPath, "/", StringComparison.Ordinal)
+            && normalizedPath.StartsWith("/Volumes/", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        return volume;
+    }
+
+    // Network shares are treated as case-insensitive during resolution: smbfs (the
+    // dominant case, e.g. /Volumes/home resolving /Volumes/Home to the same object)
+    // genuinely is, and for the others the folding cannot misattribute a path to a
+    // different volume - actual object resolution still belongs to the filesystem.
+    // The volume fingerprint carries the share identity, so its prefix marks exactly
+    // the volumes where folding applies. Everything else keeps strict resolution.
+    private StringComparison ResolutionComparison(MountedVolumeInfo volume) =>
+        volume.Fingerprint.StartsWith("mac-network-volume:", StringComparison.Ordinal)
+            ? StringComparison.OrdinalIgnoreCase
+            : _provider.PathComparison;
 
     private bool MatchesIdentity(StorageSessionIdentity expected, StorageSessionIdentity current) =>
         current.SessionId == expected.SessionId

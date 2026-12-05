@@ -47,6 +47,122 @@ public sealed class MacStorageIdentityReaderTests
     }
 
     [TestMethod]
+    public void NetworkIdentity_SmbAuthorityStripsUserinfo()
+    {
+        var identity = MacNetworkVolumeIdentity.Create("smbfs", "//photo-user@nas.local/home");
+
+        Assert.IsNotNull(identity);
+        StringAssert.StartsWith(identity.VolumeFingerprint, "mac-network-volume:");
+        StringAssert.StartsWith(identity.PhysicalDeviceFingerprint, "mac-network-share:");
+        Assert.IsFalse(identity.VolumeFingerprint.Contains('@'), "Credentials must never enter an identity: " + identity.VolumeFingerprint);
+        Assert.IsFalse(identity.VolumeFingerprint.Contains("photo-user", StringComparison.OrdinalIgnoreCase),
+            "The account name must never enter an identity: " + identity.VolumeFingerprint);
+        StringAssert.Contains(identity.VolumeFingerprint, "nas.local/home");
+        Assert.AreNotEqual(identity.VolumeFingerprint, identity.PhysicalDeviceFingerprint);
+    }
+
+    [TestMethod]
+    public void NetworkIdentity_SameShareDifferentUser_ProducesSameIdentity()
+    {
+        var first = MacNetworkVolumeIdentity.Create("smbfs", "//alice@nas.local/home");
+        var second = MacNetworkVolumeIdentity.Create("smbfs", "//bob@nas.local/home");
+
+        Assert.IsNotNull(first);
+        Assert.AreEqual(first, second, "The share identity must not depend on the mounting account.");
+    }
+
+    [TestMethod]
+    public void NetworkIdentity_ServerCaseIsFoldedButShareCaseIsPreserved()
+    {
+        var lower = MacNetworkVolumeIdentity.Create("smbfs", "//NAS.home.arpa/Data");
+        var upper = MacNetworkVolumeIdentity.Create("smbfs", "//nas.HOME.ARPA/Data");
+        var otherShareCase = MacNetworkVolumeIdentity.Create("smbfs", "//nas.home.arpa/data");
+
+        Assert.IsNotNull(lower);
+        Assert.AreEqual(lower, upper);
+        Assert.AreNotEqual(lower, otherShareCase);
+    }
+
+    [TestMethod]
+    public void NetworkIdentity_NfsStyleIsNormalized()
+    {
+        var identity = MacNetworkVolumeIdentity.Create("nfs", "NAS.home.arpa:/exports/photos");
+
+        Assert.IsNotNull(identity);
+        Assert.IsFalse(identity.VolumeFingerprint.Contains('@'));
+        StringAssert.Contains(identity.VolumeFingerprint, "nfs:nas.home.arpa:/exports/photos");
+    }
+
+    [TestMethod]
+    public void NetworkIdentity_WebdavUrlStripsUserinfo()
+    {
+        var identity = MacNetworkVolumeIdentity.Create("webdav", "https://user@nas.example.com/photos");
+
+        Assert.IsNotNull(identity);
+        Assert.IsFalse(identity.VolumeFingerprint.Contains('@'));
+        Assert.IsFalse(identity.VolumeFingerprint.Contains("user@"));
+        StringAssert.Contains(identity.VolumeFingerprint, "webdav:nas.example.com/photos");
+    }
+
+    [TestMethod]
+    public void NetworkIdentity_SmbFingerprintNeverCollidesWithPhysicalDisk()
+    {
+        var identity = MacNetworkVolumeIdentity.Create("smbfs", "//user@server/share");
+
+        Assert.IsNotNull(identity);
+        // The destination gate blocks destinations sharing the card's physical
+        // device fingerprint. Share identities must always pass that comparison
+        // against every real device identity shape.
+        Assert.IsFalse(identity.PhysicalDeviceFingerprint.StartsWith("mac-whole-disk:", StringComparison.Ordinal));
+        Assert.IsFalse(identity.PhysicalDeviceFingerprint.StartsWith("windows-physical-disk:", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public void NetworkIdentity_RejectsEmptyOrAuthoritylessSources()
+    {
+        Assert.IsNull(MacNetworkVolumeIdentity.Create("smbfs", ""));
+        Assert.IsNull(MacNetworkVolumeIdentity.Create("smbfs", "  "));
+        Assert.IsNull(MacNetworkVolumeIdentity.Create("smbfs", "//"));
+        Assert.IsNull(MacNetworkVolumeIdentity.Create("smbfs", "//@/"));
+        Assert.IsNull(MacNetworkVolumeIdentity.Create("smbfs", null));
+    }
+
+    [TestMethod]
+    public void NetworkIdentity_IsNetworkFileSystemTypeMatchesAllowlist()
+    {
+        Assert.IsTrue(MacNetworkVolumeIdentity.IsNetworkFileSystemType("smbfs"));
+        Assert.IsTrue(MacNetworkVolumeIdentity.IsNetworkFileSystemType("nfs"));
+        Assert.IsTrue(MacNetworkVolumeIdentity.IsNetworkFileSystemType("afpfs"));
+        Assert.IsTrue(MacNetworkVolumeIdentity.IsNetworkFileSystemType("webdav"));
+        Assert.IsFalse(MacNetworkVolumeIdentity.IsNetworkFileSystemType("apfs"));
+        Assert.IsFalse(MacNetworkVolumeIdentity.IsNetworkFileSystemType("hfs"));
+        Assert.IsFalse(MacNetworkVolumeIdentity.IsNetworkFileSystemType("exfat"));
+        Assert.IsFalse(MacNetworkVolumeIdentity.IsNetworkFileSystemType(""));
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("macos")]
+    [TestMethod]
+    public void MountEnumeration_ContainsRootAndCurrentlyMountedNetworkShares()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            Assert.Inconclusive("getfsstat enumeration requires macOS.");
+            return;
+        }
+
+        var mounts = MacStorageIdentityReader.EnumerateMounts();
+
+        Assert.IsTrue(mounts.Count > 0);
+        Assert.IsTrue(mounts.Any(m => m.MountPoint == "/" && m.FileSystemType == "apfs"),
+            "The root APFS mount must be enumerated: " + string.Join(";", mounts.Select(m => m.MountPoint)));
+        foreach (var mount in mounts)
+        {
+            Assert.IsFalse(string.IsNullOrWhiteSpace(mount.MountPoint));
+            Assert.IsFalse(string.IsNullOrWhiteSpace(mount.FileSystemType));
+        }
+    }
+
+    [TestMethod]
     public void MissingMount_DoesNotManufactureIdentity()
     {
         if (!OperatingSystem.IsMacOS())
