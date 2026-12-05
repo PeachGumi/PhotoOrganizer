@@ -505,8 +505,14 @@ public sealed class CameraHelperClient : ICameraDeviceService
         var info = new CameraDeviceInfo(added.DeviceId, added.Name, added.Serial, added.PersistentId, transport);
         lock (_gate)
         {
-            if (_redetectedDeviceKeys.Contains(info.DeviceKey))
+            if (_redetectedDeviceKeys.Remove(info.DeviceKey))
             {
+                // Suppressed exactly once: the key exists to mark this one re-announcement as
+                // a restart artifact, and delivering that suppression consumes it. A removal
+                // that happened while the helper was down never produced deviceRemoved, so
+                // without consuming the key here every later genuine replug would stay
+                // suppressed until the app restarts. A subsequent helper restart re-adds the
+                // keys of everything still connected, preserving crash-loop protection.
                 info = info with { SuppressAutomaticImport = true };
             }
             _devices[added.DeviceId] = info;

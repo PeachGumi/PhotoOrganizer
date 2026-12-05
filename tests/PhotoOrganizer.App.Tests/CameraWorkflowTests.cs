@@ -436,6 +436,8 @@ public sealed class CameraWorkflowTests
             var matches = Directory.EnumerateFiles(environment.DestinationPath, name, SearchOption.AllDirectories).ToArray();
             Assert.AreEqual(1, matches.Length, $"{name} must exist exactly once in the library: no duplicates, no overwrite.");
         }
+        Assert.AreEqual(0, Directory.EnumerateFiles(environment.StagingRootPath, "*", SearchOption.AllDirectories).Count(),
+            "First-run residue must be cleaned at the second import start, and the completed batch is removed file by file.");
     });
 
     [TestMethod]
@@ -495,7 +497,7 @@ public sealed class CameraWorkflowTests
     });
 
     [TestMethod]
-    public async Task CameraImport_InterruptedResidue_IsNeverScannedReusedOrDeleted() => await RunCoreDependentTest(async environment =>
+    public async Task CameraImport_InterruptedResidue_NeverReusedAndCleanedAtNextImportStart() => await RunCoreDependentTest(async environment =>
     {
         using var viewModel = environment.CreateViewModel();
         environment.Service.SetCatalog([
@@ -514,7 +516,9 @@ public sealed class CameraWorkflowTests
         var residueFiles = Directory.EnumerateFiles(environment.StagingRootPath, "*", SearchOption.AllDirectories).ToArray();
         Assert.IsTrue(residueFiles.Length >= 2, "it-1/it-2 residue must exist after the interrupted run.");
 
-        // Run 2: everything is transferred again (no reuse); residue must remain untouched.
+        // Run 2: everything is transferred again (residue is never scanned or reused).
+        // The import start is the only point where no transfer is in flight, so the
+        // device's abandoned batch roots are deleted there instead of piling up forever.
         failThird = false;
         viewModel.InvokeHandleCameraDisconnected("dev-1");
         await Task.Delay(150);
@@ -527,13 +531,35 @@ public sealed class CameraWorkflowTests
         CollectionAssert.AreEquivalent(new[] { "it-1", "it-2", "it-3" }, environment.Service.DownloadedItemIds.ToArray(), viewModel.LogText);
         foreach (var residue in residueFiles)
         {
-            Assert.IsTrue(File.Exists(residue), $"Interrupted residue must never be scanned or deleted: {residue}");
+            Assert.IsFalse(File.Exists(residue), $"Interrupted residue must be deleted at the next import start: {residue}");
         }
+        StringAssert.Contains(viewModel.LogText, "ステージング残滓");
         foreach (var name in new[] { "IMG_0001.JPG", "IMG_0002.JPG", "IMG_0003.JPG" })
         {
             Assert.AreEqual(1, Directory.EnumerateFiles(environment.DestinationPath, name, SearchOption.AllDirectories).Count(),
                 $"{name}: exactly one copy in the library.");
         }
+    });
+
+    [TestMethod]
+    public async Task CameraImport_MovFile_DateFolderUsesCameraModifiedNotTransferTime() => await RunCoreDependentTest(async environment =>
+    {
+        // Videos carry no EXIF, so date resolution falls back to the file mtime. Without
+        // restoring the camera-reported modification time after staging, the staged copy
+        // mtime is the transfer time and a GR IV style MOV shot weeks ago lands under the
+        // import day. The catalog reports 2026-12-01; anything before today proves the
+        // restore happened because the transfer always stamps "now".
+        using var viewModel = environment.CreateViewModel();
+        environment.Service.SetCatalog([CameraEnvironment.Item("it-1", "R0000001.MOV", 64)]);
+
+        viewModel.InvokeHandleCameraConnected(CameraEnvironment.Device());
+        Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadCalls >= 1, 20000));
+        await WaitForAsync(() => !viewModel.IsBusy);
+
+        var imported = Directory.EnumerateFiles(environment.DestinationPath, "R0000001*.MOV", SearchOption.AllDirectories).ToArray();
+        Assert.AreEqual(1, imported.Length, "The MOV must exist exactly once in the library.");
+        StringAssert.Contains(imported[0].Replace('\\', '/'), "2026-12-01",
+            "A video must land in the capture-day folder, not the import-day folder.");
     });
 
     [TestMethod]
