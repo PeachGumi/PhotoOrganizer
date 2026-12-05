@@ -33,7 +33,7 @@ public sealed class CameraPreferencesTests : IDisposable
         """);
 
         var store = new AppPreferencesStore(SettingsPath);
-        var loaded = store.Load();
+        var loaded = store.Load(out _);
 
         Assert.AreEqual("/photos/library", loaded.DestinationPath);
         Assert.IsTrue(loaded.EffectiveCameraAutoImport, "Auto camera import must default to true.");
@@ -44,7 +44,7 @@ public sealed class CameraPreferencesTests : IDisposable
     public void MissingSettingsFile_LoadsDefaults()
     {
         var store = new AppPreferencesStore(SettingsPath);
-        var loaded = store.Load();
+        var loaded = store.Load(out _);
         Assert.IsTrue(loaded.EffectiveCameraAutoImport);
         Assert.AreEqual("カメラ取り込み", loaded.EffectiveCameraEventName);
     }
@@ -60,7 +60,7 @@ public sealed class CameraPreferencesTests : IDisposable
             CameraEventName: "GRスナップ");
         Assert.IsTrue(store.Save(preferences, out var error), error);
 
-        var loaded = store.Load();
+        var loaded = store.Load(out _);
         Assert.IsFalse(loaded.EffectiveCameraAutoImport);
         Assert.AreEqual("GRスナップ", loaded.EffectiveCameraEventName);
     }

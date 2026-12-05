@@ -40,8 +40,14 @@ public sealed class SafetyInvariantContractTests
                     violations.Add($"{relative}:{lineNumber}: unreviewed File.Move: {line.Trim()}");
                 }
 
-                if (line.Contains("File.Replace(", StringComparison.Ordinal))
+                if (line.Contains("File.Replace(", StringComparison.Ordinal)
+                    && !(relative == "src/PhotoOrganizer.App/JsonSettingsFile.cs"
+                        && line.Contains("File.Replace(temporary, path, destinationBackupFileName: null)", StringComparison.Ordinal)))
                 {
+                    // Exception: JsonSettingsFile.ReplaceAtomically uses ReplaceFileW on
+                    // Windows because File.Move(overwrite) is delete-then-rename there,
+                    // which can lose the settings file entirely on a crash. No backup
+                    // file is produced and this only ever touches the app's own settings.
                     violations.Add($"{relative}:{lineNumber}: File.Replace is not part of the safety contract");
                 }
 
@@ -181,6 +187,10 @@ public sealed class SafetyInvariantContractTests
          && line.Contains("File.Move(temporaryPath, finalPath, overwrite: false)", StringComparison.Ordinal))
         || (relative == "src/PhotoOrganizer.App/JsonSettingsFile.cs"
             && line.Contains("File.Move(temporary, path, overwrite: true)", StringComparison.Ordinal))
+        // JsonSettingsFile moves only its own corrupt settings file aside as a
+        // <name>.corrupt-<utc> backup; nothing is deleted and no user data moves.
+        || (relative == "src/PhotoOrganizer.App/JsonSettingsFile.cs"
+            && line.Contains("File.Move(path, backup)", StringComparison.Ordinal))
         // CameraStagingStore promotes a verified download to its final staging name
         // without overwriting; an occupied final name fails the transfer instead of
         // being reused, deleted, or overwritten.

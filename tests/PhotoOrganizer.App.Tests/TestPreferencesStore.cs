@@ -11,7 +11,11 @@ internal sealed class TestPreferencesStore : IAppPreferencesStore
 
     public AppPreferences Preferences { get; private set; }
 
-    public AppPreferences Load() => Preferences;
+    public AppPreferences Load(out string? corruptionWarning)
+    {
+        corruptionWarning = null;
+        return Preferences;
+    }
 
     public bool Save(AppPreferences preferences, out string? error)
     {

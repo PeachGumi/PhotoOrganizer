@@ -267,7 +267,6 @@
                           Click="Cancel_Click"
                           IsVisible="{Binding CanCancel}"
                           IsEnabled="{Binding CanCancel}"
-                          IsCancel="True"
                           TabIndex="5"
                           AutomationProperties.Name="取り込みをキャンセル" />
                   <Button Classes="primary" Content="取り込み開始"
