@@ -92,6 +92,10 @@ public sealed partial class App : Application
         base.OnFrameworkInitializationCompleted();
     }
 
+    private void SettingsMenu_Click(object? sender, EventArgs e) => ShowSettingsWindow();
+
+    private void DiagnosticsMenu_Click(object? sender, EventArgs e) => ShowDiagnosticsWindow();
+
     internal void ShowSettingsWindow()
     {
         if (_viewModel is null) return;

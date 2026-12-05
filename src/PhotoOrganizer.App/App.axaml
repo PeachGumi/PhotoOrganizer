@@ -1,7 +1,15 @@
 <Application xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              x:Class="PhotoOrganizer.App.App"
+             Name="Photo Organizer"
              RequestedThemeVariant="Default">
+  <!-- macOS のアプリメニュー。未指定だと Avalonia 既定の「About Avalonia」が出る。 -->
+  <NativeMenu.Menu>
+    <NativeMenu>
+      <NativeMenuItem Header="設定…" Gesture="Cmd+OemComma" Click="SettingsMenu_Click" />
+      <NativeMenuItem Header="処理ログ…" Click="DiagnosticsMenu_Click" />
+    </NativeMenu>
+  </NativeMenu.Menu>
   <Application.Styles>
     <FluentTheme />
   </Application.Styles>
