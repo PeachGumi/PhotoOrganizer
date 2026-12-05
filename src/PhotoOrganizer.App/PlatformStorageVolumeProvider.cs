@@ -15,9 +15,92 @@ public sealed class PlatformStorageVolumeProvider : IStorageVolumeProvider
 
     public IReadOnlyList<MountedVolumeInfo> GetMountedVolumes()
     {
-        var systemRoot = OperatingSystem.IsWindows()
-            ? Path.GetPathRoot(Environment.SystemDirectory)
-            : "/";
+        return OperatingSystem.IsMacOS()
+            ? GetMacMountedVolumes()
+            : GetWindowsMountedVolumes();
+    }
+
+    [SupportedOSPlatform("macos")]
+    private IReadOnlyList<MountedVolumeInfo> GetMacMountedVolumes()
+    {
+        // DriveInfo.GetDrives() never reports smbfs/nfs mounts on macOS, so the
+        // kernel mount table is the only complete enumeration. Without it a network
+        // destination resolves to the root volume by longest-prefix matching and
+        // inherits the internal drive's identity (review 04 H1).
+        List<MacStorageIdentityReader.MacMountInfo> mounts;
+        try
+        {
+            mounts = MacStorageIdentityReader.EnumerateMounts().ToList();
+        }
+        catch
+        {
+            // Enumeration failure cannot be allowed to manufacture or preserve an
+            // unverified identity. Callers treat an empty set as fail-closed.
+            return [];
+        }
+
+        var volumes = new List<MountedVolumeInfo>();
+        foreach (var mount in mounts)
+        {
+            try
+            {
+                var root = PathSafety.Normalize(mount.MountPoint);
+                var isNetwork = MacNetworkVolumeIdentity.IsNetworkFileSystemType(mount.FileSystemType);
+
+                // Local volumes keep the historical scope: the root filesystem and
+                // direct /Volumes mounts. Network mounts are accepted wherever they
+                // hang (macOS also mounts network shares outside /Volumes, e.g. in
+                // the home directory) because attributing them to the root volume
+                // would repeat the misidentification this enumeration fixes.
+                if (!isNetwork
+                    && root != "/"
+                    && !root.StartsWith("/Volumes/", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (!Directory.Exists(root)) continue;
+
+                string? fingerprint;
+                string? physicalDeviceFingerprint;
+                if (isNetwork)
+                {
+                    var identity = MacNetworkVolumeIdentity.Create(mount.FileSystemType, mount.MountedFrom);
+                    fingerprint = identity?.VolumeFingerprint;
+                    physicalDeviceFingerprint = identity?.PhysicalDeviceFingerprint;
+                }
+                else
+                {
+                    // Query Disk Arbitration directly on every refresh: no subprocess
+                    // startup cost and no stale identity cache between safety checks.
+                    var identity = MacStorageIdentityReader.Read(root);
+                    fingerprint = identity?.VolumeFingerprint;
+                    physicalDeviceFingerprint = identity?.PhysicalDeviceFingerprint;
+                }
+
+                if (string.IsNullOrWhiteSpace(fingerprint)) continue;
+
+                volumes.Add(new MountedVolumeInfo(
+                    root,
+                    fingerprint,
+                    root.StartsWith("/Volumes/", StringComparison.Ordinal),
+                    string.Equals("/", root, PathComparison),
+                    physicalDeviceFingerprint));
+            }
+            catch
+            {
+                // Identity enumeration is fail-closed. Unreadable volumes are not candidates.
+            }
+        }
+
+        return volumes;
+    }
+
+    private IReadOnlyList<MountedVolumeInfo> GetWindowsMountedVolumes()
+    {
+        if (!OperatingSystem.IsWindows()) return [];
+
+        var systemRoot = Path.GetPathRoot(Environment.SystemDirectory);
 
         DriveInfo[] drives;
         try
@@ -38,45 +121,18 @@ public sealed class PlatformStorageVolumeProvider : IStorageVolumeProvider
             {
                 if (!drive.IsReady) continue;
                 var root = PathSafety.Normalize(drive.RootDirectory.FullName);
-                if (OperatingSystem.IsMacOS()
-                    && root != "/"
-                    && !root.StartsWith("/Volumes/", StringComparison.Ordinal))
-                {
-                    continue;
-                }
 
-                string? fingerprint;
-                string? physicalDeviceFingerprint;
-
-                if (OperatingSystem.IsWindows())
-                {
-                    fingerprint = TryGetWindowsVolumeGuid(root);
-                    physicalDeviceFingerprint = TryGetWindowsPhysicalDiskFingerprint(root);
-                }
-                else if (OperatingSystem.IsMacOS())
-                {
-                    // Query Disk Arbitration directly on every refresh: no subprocess
-                    // startup cost and no stale identity cache between safety checks.
-                    var identity = MacStorageIdentityReader.Read(root);
-                    fingerprint = identity?.VolumeFingerprint;
-                    physicalDeviceFingerprint = identity?.PhysicalDeviceFingerprint;
-                }
-                else
-                {
-                    continue;
-                }
-
+                var fingerprint = TryGetWindowsVolumeGuid(root);
+                var physicalDeviceFingerprint = TryGetWindowsPhysicalDiskFingerprint(root);
                 if (string.IsNullOrWhiteSpace(fingerprint)) continue;
 
                 var isSystem = !string.IsNullOrWhiteSpace(systemRoot)
                     && string.Equals(PathSafety.Normalize(systemRoot), root, PathComparison);
-                var isRemovable = drive.DriveType == DriveType.Removable
-                    || (OperatingSystem.IsMacOS() && root.StartsWith("/Volumes/", StringComparison.Ordinal));
 
                 volumes.Add(new MountedVolumeInfo(
                     root,
                     fingerprint,
-                    isRemovable,
+                    drive.DriveType == DriveType.Removable,
                     isSystem,
                     physicalDeviceFingerprint));
             }

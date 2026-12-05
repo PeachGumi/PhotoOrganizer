@@ -153,6 +153,68 @@ internal static class MacStorageIdentityReader
         }
     }
 
+
+    internal sealed record MacMountInfo(string MountPoint, string FileSystemType, string MountedFrom);
+
+    // LP64 statfs layout from <sys/mount.h> (64-bit inode variant used on all
+    // supported macOS systems). Verified against actual getfsstat output.
+    private const int StatfsSize = 2168;
+    private const int StatfsFsTypeOffset = 72;   // f_fstypename[16]
+    private const int StatfsMntOnOffset = 88;    // f_mntonname[1024]
+    private const int StatfsMntFromOffset = 1112; // f_mntfromname[1024]
+    private const int MntNowait = 1;
+
+    /// <summary>
+    /// Enumerates the live kernel mount table with getfsstat(2). DriveInfo does not
+    /// report smbfs/nfs mounts on macOS, so network volumes must be read here.
+    /// MNT_NOWAIT avoids blocking on filesystems that would otherwise sync first.
+    /// </summary>
+    public static IReadOnlyList<MacMountInfo> EnumerateMounts()
+    {
+        if (!OperatingSystem.IsMacOS()) return [];
+
+        var count = getfsstat(IntPtr.Zero, 0, MntNowait);
+        if (count <= 0) return [];
+
+        var buffer = Marshal.AllocHGlobal(StatfsSize * (count + 8));
+        try
+        {
+            var filled = getfsstat(buffer, StatfsSize * (count + 8), MntNowait);
+            if (filled <= 0) return [];
+
+            var mounts = new List<MacMountInfo>(filled);
+            for (var index = 0; index < filled; index++)
+            {
+                var entry = IntPtr.Add(buffer, StatfsSize * index);
+                var fstype = ReadCString(entry, StatfsFsTypeOffset, 16);
+                var on = ReadCString(entry, StatfsMntOnOffset, 1024);
+                var from = ReadCString(entry, StatfsMntFromOffset, 1024);
+                if (string.IsNullOrWhiteSpace(on) || string.IsNullOrWhiteSpace(fstype)) continue;
+                mounts.Add(new MacMountInfo(on, fstype, from));
+            }
+            return mounts;
+        }
+        catch
+        {
+            // Mount enumeration is fail-closed; an empty table never manufactures identity.
+            return [];
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    private static string ReadCString(IntPtr entry, int offset, int maxLength)
+    {
+        var bytes = new byte[maxLength];
+        Marshal.Copy(IntPtr.Add(entry, offset), bytes, 0, maxLength);
+        var end = Array.IndexOf(bytes, (byte)0);
+        if (end < 0) end = maxLength;
+        return end == 0 ? string.Empty : Encoding.UTF8.GetString(bytes, 0, end);
+    }
+
+    [DllImport("libSystem.dylib")] private static extern int getfsstat(IntPtr buffer, int bufferSize, int flags);
     [DllImport(DiskArbitration)] private static extern IntPtr DASessionCreate(IntPtr allocator);
     [DllImport(DiskArbitration)] private static extern IntPtr DADiskCreateFromVolumePath(IntPtr allocator, IntPtr session, IntPtr path);
     [DllImport(DiskArbitration)] private static extern IntPtr DADiskCopyDescription(IntPtr disk);
@@ -183,3 +245,76 @@ internal static class MacStorageIdentityReader
     [DllImport(IOKit)] private static extern bool IOIteratorIsValid(uint iterator);
     [DllImport(IOKit)] private static extern IntPtr IORegistryEntryCreateCFProperty(uint entry, IntPtr key, IntPtr allocator, uint options);
 }
+
+/// <summary>
+/// Builds share-level identities for network filesystem volumes. The kernel mount
+/// source (f_mntfromname) can carry the mounting account as userinfo; that part is
+/// never propagated into fingerprints or logs. The identity depends only on the
+/// filesystem type, server, and exported share path so that the same share mounted
+/// by any account is the same volume, and so that no credential or user name can
+/// persist in session fingerprints.
+/// </summary>
+internal sealed record MacNetworkVolumeIdentity(string VolumeFingerprint, string PhysicalDeviceFingerprint)
+{
+    public static bool IsNetworkFileSystemType(string fileSystemType) =>
+        fileSystemType is "smbfs" or "nfs" or "afpfs" or "webdav";
+
+    public static MacNetworkVolumeIdentity? Create(string fileSystemType, string? mountedFrom)
+    {
+        var key = NormalizeShareKey(fileSystemType, mountedFrom);
+        if (key is null) return null;
+
+        // Both fingerprints intentionally identify the same share: a network volume
+        // cannot prove a distinct backing device, and any fingerprint shared with a
+        // physical drive would weaken the copy-to-separate-device invariant. The
+        // prefixes keep a share strictly distinct from every mac-whole-disk identity.
+        return new MacNetworkVolumeIdentity(
+            "mac-network-volume:" + key,
+            "mac-network-share:" + key);
+    }
+
+    private static string? NormalizeShareKey(string fileSystemType, string? mountedFrom)
+    {
+        if (!IsNetworkFileSystemType(fileSystemType) || string.IsNullOrWhiteSpace(mountedFrom)) return null;
+
+        var source = mountedFrom.Trim();
+        string host;
+        string remainder;
+
+        if (source.StartsWith("//", StringComparison.Ordinal))
+        {
+            // smbfs/afpfs: //user@host/share. The userinfo ends at the last '@'
+            // before the first path separator and is always discarded.
+            var afterSlashes = source.Substring(2);
+            var slash = afterSlashes.IndexOf('/');
+            var authority = slash < 0 ? afterSlashes : afterSlashes.Substring(0, slash);
+            remainder = slash < 0 ? string.Empty : afterSlashes.Substring(slash);
+            var at = authority.LastIndexOf('@');
+            if (at >= 0) authority = authority.Substring(at + 1);
+            host = authority;
+        }
+        else
+        {
+            // nfs: host:/export/path. webdav: scheme://user@host/path.
+            var authorityStart = source.IndexOf("://", StringComparison.Ordinal) is var schemeIndex && schemeIndex >= 0
+                ? schemeIndex + 3
+                : 0;
+            var rest = source.Substring(authorityStart);
+            var slash = rest.IndexOf('/');
+            var colon = rest.IndexOf(':');
+            var separator = slash >= 0 && colon >= 0 ? Math.Min(slash, colon)
+                : Math.Max(slash, colon);
+            var authority = separator < 0 ? rest : rest.Substring(0, separator);
+            remainder = separator < 0 ? string.Empty : rest.Substring(separator);
+            var at = authority.LastIndexOf('@');
+            if (at >= 0) authority = authority.Substring(at + 1);
+            host = authority;
+        }
+
+        if (string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(remainder)) return null;
+        if (host.IndexOf('@') >= 0) return null;
+
+        return fileSystemType + ":" + host.ToLowerInvariant() + remainder;
+    }
+}
+
