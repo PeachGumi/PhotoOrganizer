@@ -4,26 +4,15 @@ namespace PhotoOrganizer.App;
 
 public sealed record AppPreferences(
     string DestinationPath,
-    string[] RawExtensions,
-    bool? CameraAutoImport = null,
-    string? CameraEventName = null)
+    string[] RawExtensions)
 {
-    public const bool DefaultCameraAutoImport = true;
-    public const string DefaultCameraEventName = "カメラ取り込み";
-
-    /// <summary>Effective value: older settings files predate the field and deserialize as null.</summary>
-    public bool EffectiveCameraAutoImport => CameraAutoImport ?? DefaultCameraAutoImport;
-
-    /// <summary>Effective value: falls back when missing, or when the user left it blank.</summary>
-    public string EffectiveCameraEventName => string.IsNullOrWhiteSpace(CameraEventName)
-        ? DefaultCameraEventName
-        : CameraEventName!;
-
+    // CameraAutoImport / CameraEventName keys in existing settings.json files are
+    // ignored on load (System.Text.Json skips unknown properties): camera auto-import
+    // and the camera-only event name fallback were removed. Camera imports now use
+    // the main window's event name, exactly like the SD card path.
     public static AppPreferences Default => new(
         Environment.GetFolderPath(Environment.SpecialFolder.MyPictures),
-        MediaClassifier.DefaultRawExtensions.ToArray(),
-        CameraAutoImport: DefaultCameraAutoImport,
-        CameraEventName: DefaultCameraEventName);
+        MediaClassifier.DefaultRawExtensions.ToArray());
 }
 
 public interface IAppPreferencesStore

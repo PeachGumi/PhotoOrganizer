@@ -21,14 +21,6 @@ public sealed record CameraDeviceInfo(
 {
     /// <summary>Stable key used for the staging folder (serial, then persistent id, then name).</summary>
     public string DeviceKey => CameraItemKey.DeviceKey(Serial, PersistentId, Name);
-
-    /// <summary>
-    /// True when this detection is only a side effect of the camera helper restarting and
-    /// re-announcing a camera that was already connected. Automatic import must be suppressed
-    /// for such redetections (the device list and manual import still work); a physical
-    /// removal followed by a re-arrival is never suppressed.
-    /// </summary>
-    public bool SuppressAutomaticImport { get; init; }
 }
 
 public sealed record CameraDownloadResult(string FilePath, long Size);
@@ -106,7 +98,6 @@ public sealed class CameraHelperClient : ICameraDeviceService
     private readonly int _maxConsecutiveUnexpectedExits;
     private readonly TimeSpan _catalogResponseTimeout;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
-    private readonly HashSet<string> _redetectedDeviceKeys = new(StringComparer.Ordinal);
 
     private Process? _process;
     private int _disposed;
@@ -505,16 +496,6 @@ public sealed class CameraHelperClient : ICameraDeviceService
         var info = new CameraDeviceInfo(added.DeviceId, added.Name, added.Serial, added.PersistentId, transport);
         lock (_gate)
         {
-            if (_redetectedDeviceKeys.Remove(info.DeviceKey))
-            {
-                // Suppressed exactly once: the key exists to mark this one re-announcement as
-                // a restart artifact, and delivering that suppression consumes it. A removal
-                // that happened while the helper was down never produced deviceRemoved, so
-                // without consuming the key here every later genuine replug would stay
-                // suppressed until the app restarts. A subsequent helper restart re-adds the
-                // keys of everything still connected, preserving crash-loop protection.
-                info = info with { SuppressAutomaticImport = true };
-            }
             _devices[added.DeviceId] = info;
         }
         RaiseSafe(DeviceConnected, info, "deviceConnected");
@@ -528,12 +509,6 @@ public sealed class CameraHelperClient : ICameraDeviceService
         bool known;
         lock (_gate)
         {
-            if (_devices.TryGetValue(deviceId, out var removed))
-            {
-                // A physically observed removal means the next arrival of this camera is
-                // genuine user intent again, not a restart artifact.
-                _redetectedDeviceKeys.Remove(removed.DeviceKey);
-            }
             known = _devices.Remove(deviceId);
         }
         if (known) RaiseSafe(DeviceDisconnected, deviceId, "deviceDisconnected");
@@ -579,12 +554,6 @@ public sealed class CameraHelperClient : ICameraDeviceService
                     $"Photo Organizer camera helper exited unexpectedly {_consecutiveUnexpectedExits} times in a row; automatic restart is disabled until the app restarts.");
             }
 
-            // Remember which cameras were connected so their re-announcement after the
-            // restart can be marked as a redetection rather than a genuine arrival.
-            foreach (var device in _devices.Values)
-            {
-                _redetectedDeviceKeys.Add(device.DeviceKey);
-            }
             disconnected = [.. _devices.Keys];
             _devices.Clear();
         }

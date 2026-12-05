@@ -54,7 +54,7 @@ public sealed class CorruptPreferencesStartupTests
         using var temp = new TempDirectory();
         var settingsPath = Path.Combine(temp.Path, "settings.json");
         var store = new AppPreferencesStore(settingsPath);
-        var preferences = new AppPreferences("/photos/nas", [".arw"], CameraAutoImport: true, CameraEventName: "x");
+        var preferences = new AppPreferences("/photos/nas", [".arw"]);
         Assert.IsTrue(store.Save(preferences, out var error), error);
 
         using var viewModel = CreateViewModel(store);

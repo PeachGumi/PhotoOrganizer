@@ -263,90 +263,6 @@ public sealed class CameraHelperResilienceTests : IDisposable
         }
     }
 
-    [TestMethod]
-    public async Task RedetectionAfterCrash_MarksSuppressAutomaticImport()
-    {
-        if (SkipIfUnsupported()) return;
-
-        using var client = CreateTunedClient("crash-after-add", maxConsecutiveUnexpectedExits: 30);
-        try
-        {
-            var connected = new List<CameraDeviceInfo>();
-            client.DeviceConnected += info => { lock (connected) connected.Add(info); };
-            client.Start();
-
-            Assert.IsTrue(WaitFor(() => { lock (connected) return connected.Count >= 2; }, 15000),
-                "The device should be announced once before the crash and redetected after the restart.");
-            CameraDeviceInfo first, second;
-            lock (connected) { first = connected[0]; second = connected[1]; }
-            Assert.IsFalse(first.SuppressAutomaticImport,
-                "The first-ever detection of a camera is a genuine arrival and must import normally.");
-            Assert.IsTrue(second.SuppressAutomaticImport,
-                "A camera that reappears only because the helper restarted must not trigger automatic import again.");
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable("FAKE_HELPER_BEHAVIOR", null);
-        }
-    }
-
-    [TestMethod]
-    public async Task RedetectionSuppression_IsConsumedByTheSuppressedArrival()
-    {
-        if (SkipIfUnsupported()) return;
-
-        var marker = Path.Combine(_directory, "twice-add-crashed.marker");
-        Environment.SetEnvironmentVariable("FAKE_HELPER_CRASH_MARKER", marker);
-        using var client = CreateTunedClient("crash-twice-add", maxConsecutiveUnexpectedExits: 30);
-        try
-        {
-            var connected = new List<CameraDeviceInfo>();
-            client.DeviceConnected += info => { lock (connected) connected.Add(info); };
-            client.Start();
-
-            Assert.IsTrue(WaitFor(() => { lock (connected) return connected.Count >= 4; }, 15000),
-                "Expected: initial add, restart re-add (suppressed), plus the same-session enumeration echo.");
-            CameraDeviceInfo second, fourth;
-            lock (connected) { second = connected[1]; fourth = connected[3]; }
-            Assert.IsTrue(second.SuppressAutomaticImport,
-                "The re-announcement caused by the restart itself stays suppressed.");
-            Assert.IsFalse(fourth.SuppressAutomaticImport,
-                "Once one suppressed arrival was delivered, the redetection key is consumed: " +
-                "a camera cannot stay suppressed forever when its physical removal was invisible " +
-                "because the helper was down.");
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable("FAKE_HELPER_BEHAVIOR", null);
-            Environment.SetEnvironmentVariable("FAKE_HELPER_CRASH_MARKER", null);
-        }
-    }
-
-    [TestMethod]
-    public async Task PhysicalRemoveThenReadd_DoesNotSuppress()
-    {
-        if (SkipIfUnsupported()) return;
-
-        using var client = CreateTunedClient("redetect-remove-readd");
-        try
-        {
-            var connected = new List<CameraDeviceInfo>();
-            client.DeviceConnected += info => { lock (connected) connected.Add(info); };
-            client.Start();
-
-            Assert.IsTrue(WaitFor(() => { lock (connected) return connected.Count >= 2; }, 10000),
-                "The helper re-adds the same camera after a physical removal notification.");
-            CameraDeviceInfo second;
-            lock (connected) second = connected[1];
-            Assert.IsFalse(second.SuppressAutomaticImport,
-                "A physical unplug/replug cycle is a genuine arrival, not a restart artifact.");
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable("FAKE_HELPER_BEHAVIOR", null);
-        }
-    }
-
     private const string FakeHelperScript = @"#!/usr/bin/env python3
 """"""Fake photoorganizer-camera-helper for abnormal-path tests.
 Environment knobs:
@@ -377,7 +293,7 @@ def main():
 
     if BEHAVIOR == ""crash-loop"":
         # Announce the camera and die immediately: each restart re-fires deviceAdded,
-        # which is exactly the re-import loop this test series guards against.
+        # so the consecutive-exit cap is what keeps a broken helper from spinning forever.
         emit(DEVICE)
         sys.stdout.flush()
         os._exit(7)

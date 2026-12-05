@@ -67,25 +67,6 @@
                      Classes="caption" TextWrapping="Wrap" />
         </StackPanel>
 
-        <Border Height="1" Background="#2B3939" />
-
-        <StackPanel Spacing="5">
-          <TextBlock Text="カメラ直接取り込み" Classes="section"
-                     AutomationProperties.HeadingLevel="2" />
-          <CheckBox Content="カメラ接続時に自動で取り込む"
-                    IsChecked="{Binding CameraAutoImport, Mode=TwoWay}"
-                    TabIndex="3" />
-          <Label Classes="fieldLabel"
-                 Target="CameraEventNameTextBox"
-                 Content="カメラ取り込みのイベント名" />
-          <TextBox x:Name="CameraEventNameTextBox"
-                   Text="{Binding CameraEventNamePreference, Mode=TwoWay}"
-                   PlaceholderText="カメラ取り込み"
-                   TabIndex="4"
-                   AutomationProperties.Name="カメラ取り込みのイベント名" />
-          <TextBlock Text="USB接続のカメラから取り込むときに使います。手動取り込みでメイン画面のイベント名が入力済みの場合はそちらが優先されます。"
-                     Classes="caption" TextWrapping="Wrap" />
-        </StackPanel>
 
       </StackPanel>
     </Border>

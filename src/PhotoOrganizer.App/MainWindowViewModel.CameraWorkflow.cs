@@ -11,17 +11,12 @@ public sealed partial class MainWindowViewModel
     private static readonly TimeSpan CameraTransferMaximumTimeout = TimeSpan.FromMinutes(30);
 
     private readonly List<CameraDeviceInfo> _connectedCameras = [];
-    private readonly List<string> _pendingCameraAutoImports = [];
     private string _cameraStatusText = "カメラ: 未接続";
     private string _cameraDetailText = string.Empty;
-    private bool _cameraAutoImport = AppPreferences.DefaultCameraAutoImport;
-    private string _cameraEventNamePreference = AppPreferences.DefaultCameraEventName;
     private string? _activeCameraImportDeviceId;
 
     /// <summary>Upper bound of one staged batch; tests shrink it to exercise multi-batch runs.</summary>
     internal long CameraMaxBatchBytes { get; set; } = CameraImportPlanner.DefaultMaxBatchBytes;
-    private bool _cameraBusyObserved;
-    private bool _drainingCameraQueue;
 
     public bool CameraImportAvailable => _cameraDeviceService.IsAvailable;
 
@@ -50,31 +45,8 @@ public sealed partial class MainWindowViewModel
 
     public bool HasCameraDetail => !string.IsNullOrWhiteSpace(_cameraDetailText);
 
-    public bool CameraAutoImport
-    {
-        get => _cameraAutoImport;
-        set
-        {
-            if (!SetField(ref _cameraAutoImport, value)) return;
-            SavePreferences();
-        }
-    }
-
-    public string CameraEventNamePreference
-    {
-        get => _cameraEventNamePreference;
-        set
-        {
-            if (!SetField(ref _cameraEventNamePreference, value)) return;
-            SavePreferences();
-        }
-    }
-
     private void InitializeCameraWorkflow()
     {
-        var preferences = _preferencesStore.Load(out _);
-        _cameraAutoImport = preferences.EffectiveCameraAutoImport;
-        _cameraEventNamePreference = preferences.EffectiveCameraEventName;
         UpdateCameraConnectionText();
 
         _cameraDeviceService.DeviceConnected += OnCameraDeviceConnected;
@@ -98,19 +70,21 @@ public sealed partial class MainWindowViewModel
     }
 
     private void OnCameraDeviceConnected(CameraDeviceInfo info) =>
-        PostUiTask("カメラ接続処理", () => HandleCameraConnectedAsync(info));
+        PostUiTask("カメラ接続処理", () => { HandleCameraConnected(info); return Task.CompletedTask; });
 
     private void OnCameraDeviceDisconnected(string deviceId) =>
         PostUiTask("カメラ切断処理", () => HandleCameraDisconnectedAsync(deviceId));
 
     /// <summary>Test seam: InvokeHandleCameraConnected runs the same handler synchronously.</summary>
-    internal void InvokeHandleCameraConnected(CameraDeviceInfo info) =>
-        HandleCameraConnectedAsync(info).GetAwaiter().GetResult();
+    internal void InvokeHandleCameraConnected(CameraDeviceInfo info) => HandleCameraConnected(info);
 
     internal void InvokeHandleCameraDisconnected(string deviceId) =>
         HandleCameraDisconnectedAsync(deviceId).GetAwaiter().GetResult();
 
-    private async Task HandleCameraConnectedAsync(CameraDeviceInfo info)
+    // Connecting a camera never starts an import on its own: the camera auto-import
+    // feature was removed. The connection only enables the「カメラから取り込む」button;
+    // the import starts when the user presses it.
+    private void HandleCameraConnected(CameraDeviceInfo info)
     {
         if (_disposed) return;
 
@@ -119,19 +93,6 @@ public sealed partial class MainWindowViewModel
         UpdateCameraConnectionText();
         AppendLog($"カメラ接続: {info.Name} (シリアル: {info.Serial ?? "不明"})");
         RaiseCameraCommandState();
-
-        var preferences = _preferencesStore.Load(out _);
-        if (!preferences.EffectiveCameraAutoImport) return;
-        if (info.SuppressAutomaticImport)
-        {
-            CameraDetailText = "カメラ連携が復旧しました。再開するには「カメラから取り込む」を選んでください。";
-            AppendLog(CameraDetailText);
-            return;
-        }
-
-        _pendingCameraAutoImports.RemoveAll(id => string.Equals(id, info.DeviceId, StringComparison.Ordinal));
-        _pendingCameraAutoImports.Add(info.DeviceId);
-        await DrainCameraAutoImportQueueAsync().ConfigureAwait(true);
     }
 
     private async Task HandleCameraDisconnectedAsync(string deviceId)
@@ -141,7 +102,6 @@ public sealed partial class MainWindowViewModel
         var removed = _connectedCameras.FirstOrDefault(
             device => string.Equals(device.DeviceId, deviceId, StringComparison.Ordinal));
         _connectedCameras.RemoveAll(device => string.Equals(device.DeviceId, deviceId, StringComparison.Ordinal));
-        _pendingCameraAutoImports.RemoveAll(id => string.Equals(id, deviceId, StringComparison.Ordinal));
 
         if (removed is not null)
         {
@@ -191,21 +151,10 @@ public sealed partial class MainWindowViewModel
     private void OnCameraImportPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
         if (e.PropertyName != nameof(IsBusy)) return;
+        if (IsBusy) return;
 
-        var busy = IsBusy;
-        if (busy)
-        {
-            _cameraBusyObserved = true;
-            return;
-        }
-
-        var wasObserved = _cameraBusyObserved;
-        _cameraBusyObserved = false;
+        // CanImportFromCamera depends on IsBusy; re-evaluate it when busy is released.
         RaiseCameraCommandState();
-        if (wasObserved)
-        {
-            PostUiTask("カメラ自動取り込み", DrainCameraAutoImportQueueAsync);
-        }
     }
 
     private void RaiseCameraCommandState()
@@ -220,57 +169,18 @@ public sealed partial class MainWindowViewModel
         if (_disposed || IsBusy || _connectedCameras.Count == 0) return;
         if (string.IsNullOrWhiteSpace(DestinationPath)) return;
 
+        // Same rule as the SD card path: no event name, no import. The user is asked
+        // for input instead of falling back to a hidden default.
+        if (string.IsNullOrWhiteSpace(EventName))
+        {
+            const string prompt = "イベント名を入力してください";
+            CameraDetailText = prompt;
+            AppendLog($"カメラ取り込みを開始できません: {prompt}");
+            return;
+        }
+
         var device = _connectedCameras[0];
-        var preferences = _preferencesStore.Load(out _);
-        var eventName = !string.IsNullOrWhiteSpace(EventName)
-            ? EventName.Trim()
-            : preferences.EffectiveCameraEventName;
-        await RunCameraImportAsync(device, eventName, isAutomatic: false).ConfigureAwait(true);
-    }
-
-    private async Task DrainCameraAutoImportQueueAsync()
-    {
-        if (_drainingCameraQueue || _disposed) return;
-
-        _drainingCameraQueue = true;
-        try
-        {
-            while (_pendingCameraAutoImports.Count > 0)
-            {
-                if (_disposed || IsBusy) return;
-
-                var deviceId = _pendingCameraAutoImports[0];
-                var device = _connectedCameras.FirstOrDefault(
-                    candidate => string.Equals(candidate.DeviceId, deviceId, StringComparison.Ordinal));
-                if (device is null)
-                {
-                    _pendingCameraAutoImports.RemoveAt(0);
-                    continue;
-                }
-
-                var preferences = _preferencesStore.Load(out _);
-                if (!preferences.EffectiveCameraAutoImport)
-                {
-                    _pendingCameraAutoImports.Clear();
-                    return;
-                }
-
-                var validationMessage = GetCameraImportValidationMessage(preferences.EffectiveCameraEventName);
-                if (validationMessage is not null)
-                {
-                    AppendLog($"カメラ自動取り込みを保留: {validationMessage}");
-                    return;
-                }
-
-                _pendingCameraAutoImports.RemoveAt(0);
-                await RunCameraImportAsync(device, preferences.EffectiveCameraEventName, isAutomatic: true)
-                    .ConfigureAwait(true);
-            }
-        }
-        finally
-        {
-            _drainingCameraQueue = false;
-        }
+        await RunCameraImportAsync(device, EventName.Trim()).ConfigureAwait(true);
     }
 
     private string? GetCameraImportValidationMessage(string eventName)
@@ -285,16 +195,22 @@ public sealed partial class MainWindowViewModel
             return "保存先フォルダが見つかりません";
         }
 
-        if (string.IsNullOrWhiteSpace(eventName)
-            || string.IsNullOrWhiteSpace(ImportCoordinator.SanitizeEventName(eventName.Trim())))
+        if (string.IsNullOrWhiteSpace(eventName))
         {
-            return "カメラ取り込みのイベント名にフォルダ名として使える文字を設定してください";
+            // Matches the SD card workflow headline for the same condition.
+            return "イベント名を入力してください";
+        }
+
+        if (string.IsNullOrWhiteSpace(ImportCoordinator.SanitizeEventName(eventName.Trim())))
+        {
+            // Matches the SD card input-validation message for the same condition.
+            return "イベント名にフォルダ名として使える文字を入力してください。";
         }
 
         return null;
     }
 
-    private async Task RunCameraImportAsync(CameraDeviceInfo device, string eventName, bool isAutomatic)
+    private async Task RunCameraImportAsync(CameraDeviceInfo device, string eventName)
     {
         CancellationTokenSource importCancellation;
         string destination;
@@ -320,7 +236,7 @@ public sealed partial class MainWindowViewModel
             RaiseCameraCommandState();
             CameraDetailText = $"{device.Name} から取り込んでいます";
             SetProgressState("カメラのカタログを取得中…", indeterminate: true);
-            AppendLog($"カメラ取り込み開始{(isAutomatic ? "（自動）" : string.Empty)}: {device.Name}");
+            AppendLog($"カメラ取り込み開始: {device.Name}");
 
             var validationMessage = GetCameraImportValidationMessage(eventName);
             if (validationMessage is not null)
@@ -723,10 +639,6 @@ public sealed partial class MainWindowViewModel
                 UpdateCameraConnectionText();
                 RaiseCommandState();
                 RaiseCameraCommandState();
-                // Busy is released here, so queued cameras can start immediately. The
-                // SD import path cannot touch this partial; its completion is observed
-                // through the IsBusy property watcher instead.
-                await DrainCameraAutoImportQueueAsync().ConfigureAwait(true);
             }
         }
     }
