@@ -156,11 +156,13 @@ public sealed class ImportWorkflowRegressionTests
         Assert.IsFalse(viewModel.IsSafeToReuseCurrentCard);
         Assert.IsFalse(viewModel.HasCompletedImport);
         Assert.IsTrue(viewModel.DestinationNeedsReselection);
-        Assert.AreEqual("取り込みキャンセル", viewModel.ProgressLabel);
+        // Cancellation is now prompt: the import unwinds while the removal is being
+        // handled, so the final label is the actionable destination guidance.
+        Assert.AreEqual("保存先を再確認してください", viewModel.ProgressLabel);
     }
 
     [TestMethod]
-    public async Task StartImportAsync_SourceRemovalDoesNotDrainPendingCardsAfterFailure()
+    public async Task StartImportAsync_SourceRemovalDrainsPendingCardsAfterAbort()
     {
         using var environment = WorkflowEnvironment.Create();
         using var viewModel = environment.CreateViewModel();
@@ -183,7 +185,13 @@ public sealed class ImportWorkflowRegressionTests
 
         Assert.IsFalse(viewModel.IsSafeToReuseCurrentCard);
         Assert.IsFalse(viewModel.HasCompletedImport);
-        Assert.AreEqual(1, viewModel.PendingSdCount);
+        // The removed card is physically gone, so nothing actionable is hidden by
+        // resuming the queue: the waiting card is scanned instead of stalling
+        // forever (review F-03). The scan itself drains asynchronously.
+        Assert.IsTrue(
+            await WaitForStableIdleAsync(viewModel),
+            $"The queued card did not drain after the active card was removed. Log: {viewModel.LogText}");
+        Assert.AreEqual(0, viewModel.PendingSdCount);
         Assert.AreEqual(string.Empty, viewModel.SelectedSdPath);
     }
 
@@ -246,6 +254,39 @@ public sealed class ImportWorkflowRegressionTests
         viewModel.DestinationPath = environment.DestinationPaths[0];
 
         Assert.AreEqual(environment.DestinationPaths[0], preferences.Preferences.DestinationPath);
+    }
+
+    private static async Task<bool> WaitForAsync(Func<bool> condition, int milliseconds = 10000)
+    {
+        var deadline = DateTime.Now.AddMilliseconds(milliseconds);
+        while (DateTime.Now < deadline)
+        {
+            if (condition()) return true;
+            await Task.Delay(25);
+        }
+        return condition();
+    }
+
+    // A no-media drain end state is observationally identical to the transient gap
+    // between dequeuing and scan start, so idle must be stable before concluding.
+    private static async Task<bool> WaitForStableIdleAsync(MainWindowViewModel viewModel, int milliseconds = 10000)
+    {
+        var deadline = DateTime.Now.AddMilliseconds(milliseconds);
+        var stableSince = DateTime.MinValue;
+        while (DateTime.Now < deadline)
+        {
+            if (viewModel.IsBusy)
+            {
+                stableSince = DateTime.MinValue;
+            }
+            else
+            {
+                if (stableSince == DateTime.MinValue) stableSince = DateTime.Now;
+                if ((DateTime.Now - stableSince).TotalMilliseconds >= 200) return true;
+            }
+            await Task.Delay(25);
+        }
+        return false;
     }
 
     private static Task InvokeVolumeRemovalAsync(MainWindowViewModel viewModel, string root)

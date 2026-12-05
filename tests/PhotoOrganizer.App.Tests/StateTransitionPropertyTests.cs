@@ -80,7 +80,9 @@ public sealed class StateTransitionPropertyTests
                 removeGone,
                 provider.PathComparison);
 
-            Assert.IsFalse(viewModel.IsBusy, $"seed={seed}: workflow remained busy after the controlled scan completed.");
+            Assert.IsTrue(
+                await WaitForStableIdleAsync(viewModel),
+                $"seed={seed}: workflow remained busy after the controlled scan completed.");
             Assert.AreEqual(expected.SelectedPath, viewModel.SelectedSdPath, $"seed={seed}: selected-card state diverged from model.");
             Assert.AreEqual(expected.PendingCount, viewModel.PendingSdCount, $"seed={seed}: pending queue diverged from model.");
             Assert.AreNotEqual(
@@ -122,6 +124,28 @@ public sealed class StateTransitionPropertyTests
                     $"seed={seed}: source media bytes changed: {snapshot.Key}");
             }
         }
+    }
+
+    // The pending-queue drain is a fire-and-forget chain of scans: idle gaps between
+    // chain links are brief, so a stable idle window means the chain has settled.
+    private static async Task<bool> WaitForStableIdleAsync(MainWindowViewModel viewModel, int milliseconds = 10000)
+    {
+        var deadline = DateTime.Now.AddMilliseconds(milliseconds);
+        var stableSince = DateTime.MinValue;
+        while (DateTime.Now < deadline)
+        {
+            if (viewModel.IsBusy)
+            {
+                stableSince = DateTime.MinValue;
+            }
+            else
+            {
+                if (stableSince == DateTime.MinValue) stableSince = DateTime.Now;
+                if ((DateTime.Now - stableSince).TotalMilliseconds >= 200) return true;
+            }
+            await Task.Delay(25);
+        }
+        return false;
     }
 
     private static IReadOnlyList<CardCase> CreateCards(string root)

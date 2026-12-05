@@ -31,6 +31,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
     private ImportScanSession? _ejectingSession;
     private bool _ejectRemovalObserved;
     private bool _isSafeToReuseCurrentCard;
+    private int _destinationValidationGeneration;
     private bool _destinationNeedsReselection;
     private bool _disposed;
 
@@ -107,6 +108,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
 
         _storageSessions.VolumeMounted += OnVolumeMounted;
         _storageSessions.VolumeRemoved += OnVolumeRemoved;
+        PropertyChanged += OnCardWorkflowPropertyChanged;
         InitializeCameraWorkflow();
     }
 
@@ -410,38 +412,85 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
         DestinationPath = path;
     }
 
-    public async Task ValidateDestinationAsync()
+    internal enum DestinationValidationOutcome
     {
-        if (_disposed) return;
+        Completed,
+        TimedOut
+    }
+
+    public Task ValidateDestinationAsync() => ValidateDestinationAsync(CancellationToken.None);
+
+    // The probe touches the destination volume (Directory.Exists) and the platform
+    // volume enumeration (StorageSessionTracker.Capture). On a hung NAS/SMB mount both
+    // can block inside the kernel forever, so the probe is abandoned on timeout or
+    // cancellation instead of awaited: callers must never inherit the hang.
+    internal async Task<DestinationValidationOutcome> ValidateDestinationAsync(CancellationToken cancellationToken)
+    {
+        if (_disposed) return DestinationValidationOutcome.Completed;
 
         RefreshLightweightInputValidation();
-        if (!string.IsNullOrWhiteSpace(_lightweightInputValidationMessage)) return;
+        if (!string.IsNullOrWhiteSpace(_lightweightInputValidationMessage)) return DestinationValidationOutcome.Completed;
 
         var session = _scanSession;
         var destination = DestinationPath;
         if (session is null || string.IsNullOrWhiteSpace(destination))
         {
             SetDestinationStorageValidationMessage(string.Empty);
-            return;
+            return DestinationValidationOutcome.Completed;
         }
 
+        var generation = Interlocked.Increment(ref _destinationValidationGeneration);
         string validationMessage;
+        var timedOut = false;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(DestinationValidationTimeoutForTests);
+        var probe = Task.Run(() => GetDestinationStorageValidationMessage(session, destination));
         try
         {
-            validationMessage = await Task.Run(() => GetDestinationStorageValidationMessage(session, destination)).ConfigureAwait(true);
+            validationMessage = await probe.WaitAsync(timeout.Token).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            ObserveAbandonedProbe(probe);
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            ObserveAbandonedProbe(probe);
+            timedOut = true;
+            validationMessage = "保存先が応答しません。接続状態を確認し、利用できる保存先を選び直してください。";
         }
         catch (Exception exception)
         {
+            ObserveAbandonedProbe(probe);
             AppendLog($"保存先の事前確認に失敗: {exception.Message}");
             validationMessage = "保存先の状態を確認できませんでした。「選択…」から保存先を選び直してください。";
         }
 
         if (_disposed
+            || generation != Volatile.Read(ref _destinationValidationGeneration)
             || !ReferenceEquals(session, _scanSession)
-            || !string.Equals(destination, DestinationPath, StringComparison.Ordinal)) return;
+            || !string.Equals(destination, DestinationPath, StringComparison.Ordinal))
+        {
+            return timedOut ? DestinationValidationOutcome.TimedOut : DestinationValidationOutcome.Completed;
+        }
 
         SetDestinationStorageValidationMessage(validationMessage);
+        if (timedOut)
+        {
+            AppendLog("保存先の確認がタイムアウトしました。保存先が応答しないため取り込みを開始できません。");
+        }
+        return timedOut ? DestinationValidationOutcome.TimedOut : DestinationValidationOutcome.Completed;
     }
+
+    // The abandoned probe thread may be stuck in a kernel call forever. Its completion
+    // (if it ever happens) must not surface as an unobserved task exception.
+    private static void ObserveAbandonedProbe(Task<string> probe) =>
+        _ = probe.ContinueWith(
+            completed => { _ = completed.Exception; },
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
 
     public bool CanCloseWindow()
     {
@@ -459,6 +508,9 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
 
     /// <summary>Set by the real app before construction; tests keep an in-memory store.</summary>
     internal static string? DestinationHashStorePath { get; set; }
+
+    /// <summary>Test seam: shrink the destination-probe timeout so hung-storage tests stay fast.</summary>
+    internal static TimeSpan DestinationValidationTimeoutForTests { get; set; } = TimeSpan.FromSeconds(30);
 
     private readonly DestinationHashStore _destinationHashStore = CreateDestinationHashStore();
 
@@ -769,6 +821,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDispo
         _disposed = true;
         _storageSessions.VolumeMounted -= OnVolumeMounted;
         _storageSessions.VolumeRemoved -= OnVolumeRemoved;
+        PropertyChanged -= OnCardWorkflowPropertyChanged;
 
         try { _scanCancellation?.Cancel(); }
         catch (Exception exception)
