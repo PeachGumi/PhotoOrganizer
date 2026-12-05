@@ -390,6 +390,8 @@ OSやストレージの書き込みキャッシュから読み出せる状態で
 
 OSへ永続化を要求できなかった場合は、現時点でSHA-256が一致していても「SDカード再利用可能」とは判定しません。
 
+ただし、SMB / NFS のようなネットワークマウントなど、`F_FULLFSYNC` 自体に対応していない保存先では、より弱い `fsync` までの書き出し確定で代用します。この場合も「再利用可能」にはなりますが、緑の詳細表示と処理ログに完全同期ではないことが明記され、デバイスへの書き込み完了が保存先ストレージ (NAS 等) 側の実装に依存することを確認できるようになっています。
+
 ### 7. 書き込み完了確認のあとに、もう一度SHA-256を計算する
 
 保存先をハッシュしてから書き込み完了を要求し、そのまま終了するわけではありません。
@@ -470,8 +472,8 @@ Photo Organizer は常駐しません。普通のアプリとして、起動す�
 
 - ログイン時の自動起動や、トレイ / メニューバーへの常駐機能はありません。SDカードを挿したときは、Photo Organizer を起動してください
 - アプリ起動中に有効なカメラカードを検出すると、ウィンドウを前面に出してスキャン結果を表示します
-- 取り込み中は、ウィンドウを閉じる操作や通常の終了操作で処理を中断しないよう、終了を拒否します。処理の終了を待ってから閉じてください
-- OSの再起動やログアウトそのものは妨げません
+- スキャン・取り込み・取り出しの処理中は、ウィンドウを閉じる操作や通常の終了操作で処理を中断しないよう、終了を拒否します。処理の終了を待ってから閉じてください
+- これらの処理中は OSの再起動やログアウトもいったん止まります (拒否と同時に処理中であることをログとウィンドウに示し、処理終了後にやり直せます)。処理をしていない通常時は、OSの再起動やログアウトを妨げません
 
 処理中に2枚目のカメラカードが接続されても、処理対象を勝手に切り替えません。2枚目は待機列に入り、現在の処理が終わったあとに扱われます。
 
@@ -587,8 +589,8 @@ Photo Organizer は、安全性に関わる中心ロジックがOSごとに分�
 ```text
 ┌─────────────────────────────────────────────┐
 │ PhotoOrganizer.App                          │
-│ Avalonia UI / tray / menu bar / settings    │
-│ startup / storage platform adapters         │
+│ Avalonia UI / windows / settings            │
+│ storage adapters / lifecycle guard          │
 └──────────────────────┬──────────────────────┘
                        │
                        v
@@ -629,12 +631,15 @@ PhotoOrganizer/
 │  └─ PhotoOrganizer.App/         # Avaloniaアプリ + OS固有処理
 ├─ tests/
 │  ├─ PhotoOrganizer.Core.Tests/  # 共通安全ロジックの回帰テスト
-│  └─ PhotoOrganizer.App.Tests/   # OS固有処理 / diskutil / startup / storage識別テスト
+│  ├─ PhotoOrganizer.App.Tests/   # OS固有処理 / diskutil / 終了ガード / storage識別テスト
+│  └─ PhotoOrganizer.FaultInjection.Worker/  # プロセスクラッシュ注入用ワーカー (テスト専用)
 ├─ tools/
 │  └─ PhotoOrganizer.IoBenchmark/ # SHA-256 / 保存先検索 / 安全コピー / end-to-end取り込みベンチマーク
-├─ docs/
+├─ docs/                           # 主要ドキュメント
 │  ├─ ARCHITECTURE.md
+│  ├─ CAMERA_IMPORT.md
 │  ├─ DATA_SAFETY.md
+│  ├─ IMPORT_SAFETY.md
 │  ├─ MIGRATION_PLAN.md
 │  ├─ RELEASE.md
 │  ├─ RELEASE_ACCEPTANCE.md

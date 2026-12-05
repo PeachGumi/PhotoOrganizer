@@ -39,7 +39,7 @@ Port the macOS fail-closed state machine into shared application logic:
 
 Destination-inside-source/card rejection and capacity preflight are required before copy begins.
 
-## Phase 4 — unified UI, settings and resident workflow
+## Phase 4 — unified UI, settings and foreground workflow
 
 Reproduce the useful workflows from both applications in Avalonia:
 
@@ -98,7 +98,7 @@ Before marking the legacy repositories read-only:
 
 - all shared Core safety tests pass on Windows and macOS;
 - platform identity/removal tests pass;
-- tray/menu-bar and background-start behavior passes on both operating systems;
+- foreground-only lifecycle is verified on both operating systems: launching shows the main window, closing it exits the app, no tray/menu-bar resident mode exists, and quit/close is rejected while an import or scan is active;
 - real SD-card repeated-import acceptance passes on both operating systems;
 - filename reuse, same-name/different-bytes, unplug, destination removal, forced-exit, and same-path/storage-replacement cases pass;
 - signed production artifacts pass installation and runtime acceptance;

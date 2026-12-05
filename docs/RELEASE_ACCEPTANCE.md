@@ -15,7 +15,7 @@ A workflow success is necessary but not sufficient for a production-ready Photo 
 - [ ] macOS DMG passes `stapler validate` and Gatekeeper assessment.
 - [ ] No unsigned substitute artifact is present in the Release.
 
-## Clean-machine install, resident mode and launch
+## Clean-machine install, launch and window lifecycle
 
 - [ ] Windows x64 package launches on a clean supported x64 Windows machine without a .NET runtime preinstall.
 - [ ] Windows arm64 package launches on a clean supported ARM64 Windows machine when hardware is available.
@@ -28,7 +28,7 @@ A workflow success is necessary but not sufficient for a production-ready Photo 
 - [ ] Closing the main window while idle terminates the application.
 - [ ] Quit via the application menu / Cmd+Q / Dock terminates the application while idle.
 - [ ] During an active import, normal window close and platform graceful quit requests do not interrupt the import; idle quit after the import finishes works normally.
-- [ ] OS restart/logout is not blocked while the app is idle.
+- [ ] OS restart/logout is not blocked while the app is idle; during an active scan/import/eject it is cancelled with the workflow window shown, and succeeds when retried after processing finishes.
 - [ ] An already-mounted or newly inserted valid camera card while the app is running automatically brings the workflow window forward.
 - [ ] A legacy login-startup registration (Windows Run value or macOS LaunchAgent from an older version) is removed on first launch after upgrade; unrelated startup entries are untouched.
 - [ ] Application restart always returns SD reuse safety to an unverified state; a previous green state is never restored from settings.
@@ -57,6 +57,7 @@ Use disposable/test media with independent ground-truth copies. Do not begin acc
 - [ ] Copy completion does not show the green reuse state before the post-import rescan, fresh SHA-256 verification, durable destination synchronization, and final storage-identity checks finish.
 - [ ] Green `保存先コピー検証済み — SDカード再利用可能` appears only after every currently supported file on the card has an independent destination size+SHA-256 match whose destination can be durably synchronized.
 - [ ] The green detail/log explicitly reports durable destination synchronization; it must not describe a cache-readable SHA-256 match alone as sufficient proof.
+- [ ] On a network destination that cannot implement a full media sync (SMB/NFS), the import may still reach green only through the weaker `fsync` level, and the green detail plus processing log must state that the destination is `F_FULLFSYNC`-incapable and that device-level write completion depends on the destination storage itself; the text must not imply a full sync happened.
 
 ## Durable destination interruption acceptance
 
@@ -97,7 +98,7 @@ For every cycle:
 - [ ] Remove the destination during copy/final verification: operation fails closed; no reuse-safe state appears.
 - [ ] Cancel during copy: source remains untouched and reuse remains blocked/unverified.
 - [ ] Attempt normal application close during an active import: close is prevented until processing/cancellation resolves.
-- [ ] Attempt tray/menu-bar Quit during an active import: shutdown is rejected and the workflow window is shown.
+- [ ] Attempt application quit (application menu / Cmd+Q / Dock on macOS, window close or taskbar close on Windows) during an active import: shutdown is rejected, the rejection is logged, and the workflow window is brought forward.
 - [ ] Mount a different card/device at the same path after a successful scan: the old scan session is rejected.
 - [ ] Unmount and remount the same card in the same app session: the previous mount-session approval is invalidated and a fresh scan is required.
 - [ ] Change the physical-device mapping associated with an otherwise unchanged mounted-volume identity: the previous session is invalidated.
