@@ -74,5 +74,14 @@ public sealed record ImportRunResult(
     ImportSummary Summary,
     FormatVerificationResult? Verification = null)
 {
+    /// <summary>
+    /// The yyyy-MM-dd event-folder date key this run resolved, present only when the
+    /// run had new copy candidates (files not already proven byte-identical in the
+    /// destination library). A duplicates-only run leaves this null so a batched
+    /// caller can tell that nothing new decided the folder date. Non-positional so
+    /// existing constructions keep compiling unchanged.
+    /// </summary>
+    public string? EventDateKey { get; init; }
+
     public bool IsSafeToReuse => Status == ImportSafetyStatus.SafeToReuse;
 }

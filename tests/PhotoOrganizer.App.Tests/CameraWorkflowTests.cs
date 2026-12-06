@@ -616,6 +616,120 @@ public sealed class CameraWorkflowTests
         }
     });
 
+    /// <summary>
+    /// Seeds the destination library with the exact bytes the fake camera would transfer
+    /// for <paramref name="item"/>, so the SHA-256 backup lookup treats it as already backed up.
+    /// </summary>
+    private static void SeedDestinationCopy(CameraEnvironment environment, CameraItem item, string seedName)
+    {
+        var path = Path.Combine(environment.DestinationPath, seedName);
+        File.WriteAllBytes(path, FakeCameraDeviceService.FakeContent(item));
+    }
+
+    [TestMethod]
+    public async Task CameraImport_DuplicatesInBatch_DoNotShiftEventFolderDate() => await RunCoreDependentTest(async environment =>
+    {
+        // A card still holds an old already-imported photo next to a new one. The event
+        // folder must be keyed by the NEW copy's capture date; the backed-up duplicate
+        // must not pull the folder back to its own older date. Times stay on the same
+        // local date under every plausible test-machine timezone (±12h).
+        var oldDate = new DateTimeOffset(2026, 11, 1, 10, 0, 0, TimeSpan.Zero);
+        var newDate = new DateTimeOffset(2026, 12, 5, 10, 0, 0, TimeSpan.Zero);
+        var oldItem = CameraEnvironment.Item("it-old", "IMG_old.JPG", 100, created: oldDate, modified: oldDate);
+        var newItem = CameraEnvironment.Item("it-new", "IMG_new.JPG", 100, created: newDate, modified: newDate);
+        SeedDestinationCopy(environment, oldItem, "preexisting_old.JPG");
+        using var viewModel = environment.CreateViewModel();
+        environment.Service.SetCatalog([oldItem, newItem]);
+        viewModel.EventName = "テスト撮影";
+
+        await ConnectAndStartManually(viewModel, environment.Service);
+        Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadCalls >= 2, 20000),
+            "Both items must be transferred. " + viewModel.LogText);
+        await WaitForAsync(() => !viewModel.IsBusy);
+
+        var eventFolders = Directory
+            .EnumerateDirectories(environment.DestinationPath, "*_テスト撮影", SearchOption.AllDirectories)
+            .ToArray();
+        Assert.AreEqual(1, eventFolders.Length,
+            $"Exactly one event folder must be created: {string.Join(" | ", eventFolders)}");
+        StringAssert.Contains(eventFolders[0].Replace('\\', '/'), "2026-12-05",
+            "The event folder must be keyed by the new copy's capture date, not the already-backed-up duplicate's older date.");
+        Assert.AreEqual(1, Directory.EnumerateFiles(eventFolders[0], "IMG_new.JPG", SearchOption.AllDirectories).Count(),
+            "The new photo must land in the event folder keyed by its own capture date.");
+    });
+
+    [TestMethod]
+    public async Task CameraImport_LeadingDuplicateOnlyBatches_EventFolderKeyedByFirstNewCopy() => await RunCoreDependentTest(async environment =>
+    {
+        // The leading batches contain only already-imported photos; new media first
+        // appears in a later batch, and the trailing batch is again duplicates only.
+        // The single event folder must be keyed by the first new copy's date, and the
+        // completion text must keep pointing at that folder even though the last batch
+        // copied nothing new.
+        var d1Date = new DateTimeOffset(2026, 11, 1, 10, 0, 0, TimeSpan.Zero);
+        var d2Date = new DateTimeOffset(2026, 11, 2, 10, 0, 0, TimeSpan.Zero);
+        var newDate = new DateTimeOffset(2026, 12, 5, 10, 0, 0, TimeSpan.Zero);
+        var d3Date = new DateTimeOffset(2026, 12, 6, 10, 0, 0, TimeSpan.Zero);
+        var d1 = CameraEnvironment.Item("it-d1", "IMG_d1.JPG", 100, created: d1Date, modified: d1Date);
+        var d2 = CameraEnvironment.Item("it-d2", "IMG_d2.JPG", 100, created: d2Date, modified: d2Date);
+        var n1 = CameraEnvironment.Item("it-n1", "IMG_n1.JPG", 100, created: newDate, modified: newDate);
+        var n2 = CameraEnvironment.Item("it-n2", "IMG_n2.JPG", 100, created: newDate, modified: newDate);
+        var d3 = CameraEnvironment.Item("it-d3", "IMG_d3.JPG", 100, created: d3Date, modified: d3Date);
+        SeedDestinationCopy(environment, d1, "preexisting_d1.JPG");
+        SeedDestinationCopy(environment, d2, "preexisting_d2.JPG");
+        SeedDestinationCopy(environment, d3, "preexisting_d3.JPG");
+        using var viewModel = environment.CreateViewModel();
+        environment.Service.SetCatalog([d1, d2, n1, n2, d3]);
+        viewModel.CameraMaxBatchBytes = 150;
+        viewModel.EventName = "テスト撮影";
+
+        await ConnectAndStartManually(viewModel, environment.Service);
+        Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadCalls >= 5, 20000),
+            "All five batched items must be transferred. " + viewModel.LogText);
+        await WaitForAsync(() => !viewModel.IsBusy);
+
+        var eventFolders = Directory
+            .EnumerateDirectories(environment.DestinationPath, "*_テスト撮影", SearchOption.AllDirectories)
+            .ToArray();
+        Assert.AreEqual(1, eventFolders.Length,
+            $"One import must produce exactly one event folder regardless of batching: {string.Join(" | ", eventFolders)}");
+        StringAssert.Contains(eventFolders[0].Replace('\\', '/'), "2026-12-05",
+            "The event folder must be keyed by the first new copy's capture date, never by a duplicate-only leading batch.");
+        foreach (var name in new[] { "IMG_n1.JPG", "IMG_n2.JPG" })
+        {
+            Assert.AreEqual(1, Directory.EnumerateFiles(eventFolders[0], name, SearchOption.AllDirectories).Count(),
+                $"{name} must exist exactly once inside the single event folder.");
+        }
+        StringAssert.Contains(viewModel.CameraDetailText.Replace('\\', '/'), "2026-12-05_テスト撮影",
+            "The completion text must keep pointing at the real event folder even though the final batch copied nothing new.");
+    });
+
+    [TestMethod]
+    public async Task CameraImport_AllBatchesDuplicates_NoEventFolderCreated() => await RunCoreDependentTest(async environment =>
+    {
+        // Everything on the card is already backed up: no new event folder may appear at all.
+        var d1Date = new DateTimeOffset(2026, 11, 1, 10, 0, 0, TimeSpan.Zero);
+        var d2Date = new DateTimeOffset(2026, 12, 5, 10, 0, 0, TimeSpan.Zero);
+        var d1 = CameraEnvironment.Item("it-d1", "IMG_d1.JPG", 100, created: d1Date, modified: d1Date);
+        var d2 = CameraEnvironment.Item("it-d2", "IMG_d2.JPG", 100, created: d2Date, modified: d2Date);
+        SeedDestinationCopy(environment, d1, "preexisting_d1.JPG");
+        SeedDestinationCopy(environment, d2, "preexisting_d2.JPG");
+        using var viewModel = environment.CreateViewModel();
+        environment.Service.SetCatalog([d1, d2]);
+        viewModel.CameraMaxBatchBytes = 150;
+        viewModel.EventName = "テスト撮影";
+
+        await ConnectAndStartManually(viewModel, environment.Service);
+        Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadCalls >= 2, 20000),
+            "Both items must be transferred even though both are duplicates. " + viewModel.LogText);
+        await WaitForAsync(() => !viewModel.IsBusy);
+
+        Assert.AreEqual(0, Directory
+                .EnumerateDirectories(environment.DestinationPath, "*_テスト撮影", SearchOption.AllDirectories)
+                .Count(),
+            "When every batch is duplicates only, no new event folder may be created.");
+    });
+
     [TestMethod]
     public async Task CameraImport_MovFile_DateFolderUsesCameraModifiedNotTransferTime() => await RunCoreDependentTest(async environment =>
     {

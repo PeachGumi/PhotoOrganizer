@@ -360,18 +360,18 @@ public sealed partial class MainWindowViewModel
             var transferTotalOverall = Math.Max(1, totalPlanned);
             // One import must land in one event folder even when the transfer is split
             // into byte-limited batches, each of which is a separate ImportAsync run.
-            // The planner orders batches by capture time, so the first batch holds the
-            // oldest media of the whole import. Its date key — resolved by
-            // MediaDateResolver (EXIF first, restored camera mtime fallback) from the
-            // actual staged files rather than the catalog timestamps — is pinned and
-            // passed to every batch of this import. Deriving a key per batch instead
-            // splits one event across multiple date folders (the real-hardware failure
-            // with 478 files across two days). Staging the entire import before copying
-            // would give the same guarantee, but doubles peak disk usage and destroys
-            // the memory of already-imported batches on interruption, so the key is
-            // pinned instead. Cameras whose catalog ordering disagrees wildly with the
-            // EXIF ordering (broken clocks) can deviate: the pinned key is then the
-            // oldest of the first batch, not of the whole import.
+            // The key is NOT resolved before the dedup pass: a batch holding only
+            // already-backed-up photos contributes nothing new, so its capture dates
+            // must never reach the folder name. Instead the first batch whose dedup
+            // leaves new copy candidates resolves its key inside ImportAsync from the
+            // pending files alone (EXIF first, restored camera mtime fallback), reports
+            // it back on the result after the final verification succeeds, and that
+            // key is pinned for every following batch of this import. Deriving a key
+            // per batch instead splits one event across multiple date folders (the
+            // real-hardware failure with 478 files across two days). Cameras whose
+            // catalog ordering disagrees wildly with the EXIF ordering (broken clocks)
+            // can deviate: the pinned key is then the oldest of the first batch with
+            // new copies, not of the whole import.
             string? cameraEventDateKey = null;
 
             foreach (var batch in plan.Batches)
@@ -573,16 +573,6 @@ public sealed partial class MainWindowViewModel
                 }
 
                 var session = scan.Session;
-                if (cameraEventDateKey is null)
-                {
-                    // Resolve once per import, while the first batch is still fully staged:
-                    // all scanned files contribute, exactly like the natural resolution
-                    // inside ImportAsync, so a batch that is entirely backed up already
-                    // still keys the folder correctly.
-                    cameraEventDateKey = new MediaDateResolver()
-                        .ResolveDateSummary(session.Files)
-                        .EarliestDateKey;
-                }
 
                 var progress = new Progress<ImportProgress>(update =>
                 {
@@ -626,7 +616,6 @@ public sealed partial class MainWindowViewModel
                 copiedTotal += result.Summary.Copied;
                 existingTotal += result.Summary.SkippedAlreadyBackedUp;
                 failedTotal += result.Summary.Failed;
-                if (!string.IsNullOrWhiteSpace(result.Summary.BasePath)) lastBasePath = result.Summary.BasePath;
                 foreach (var error in result.Summary.Errors.Take(5)) AppendLog($"エラー: {error}");
 
                 if (!result.IsSafeToReuse)
@@ -635,6 +624,16 @@ public sealed partial class MainWindowViewModel
                     failureMessage = "保存先へのコピーまたは最終検証を完了できませんでした。やり直すと最初から転送し直します。保存先の重複は発生しません。";
                     AppendLog($"カメラ取り込み失敗: {result.Message}");
                     return;
+                }
+
+                // The date is pinned only after this batch's final verification succeeded,
+                // and only when the batch actually had new copy candidates: a
+                // duplicates-only batch must neither key the event folder nor replace
+                // the completion-text path of the batch that really copied new media.
+                if (result.EventDateKey is not null)
+                {
+                    cameraEventDateKey ??= result.EventDateKey;
+                    if (!string.IsNullOrWhiteSpace(result.Summary.BasePath)) lastBasePath = result.Summary.BasePath;
                 }
 
                 var deleteFailures = await Task.Run(

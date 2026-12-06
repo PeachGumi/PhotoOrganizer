@@ -602,7 +602,13 @@ public sealed class ImportCoordinator
                 ImportSafetyStatus.SafeToReuse,
                 $"Verified {verification.Verified} supported file(s) by size and SHA-256 and durably synchronized destination storage. Camera card may be reused.",
                 summary,
-                verification);
+                verification)
+            {
+                // Only a run that had new copy candidates reports the key it used, so
+                // a batched camera import can pin its folder date to the first batch
+                // that really copied new media instead of a duplicates-only batch.
+                EventDateKey = pending.Length > 0 ? dateKey : null
+            };
         }
         catch (OperationCanceledException)
         {
