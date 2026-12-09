@@ -76,6 +76,41 @@ public sealed class CopyPathSafetyRegressionTests
     }
 
     [TestMethod]
+    public async Task DestinationLookup_RejectsSourceUnderSymlinkEvenWhenLeafIsMissing()
+    {
+        using var temp = new TempDirectory();
+        var alias = Path.Combine(temp.Root, "source-alias");
+        try
+        {
+            Directory.CreateSymbolicLink(alias, temp.Source);
+        }
+        catch (Exception ex) when (ex is PlatformNotSupportedException or UnauthorizedAccessException or IOException)
+        {
+            Assert.Inconclusive($"Directory symbolic links are unavailable in this test environment: {ex.Message}");
+        }
+
+        var result = await new DestinationLibrary()
+            .FindVerifiedBackupsAsync([Path.Combine(alias, "missing.jpg")], temp.Destination);
+
+        Assert.AreEqual(0, result.MatchedSources.Count);
+        Assert.IsTrue(result.Errors.Any(error => error.Contains("source path is not direct", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public async Task DestinationLookup_SkipsMissingAndEmptyDirectSourcesWithoutErrors()
+    {
+        using var temp = new TempDirectory();
+        var empty = Path.Combine(temp.Source, "empty.jpg");
+        File.WriteAllText(empty, string.Empty);
+
+        var result = await new DestinationLibrary()
+            .FindVerifiedBackupsAsync([Path.Combine(temp.Source, "missing.jpg"), empty], temp.Destination);
+
+        Assert.AreEqual(0, result.MatchedSources.Count);
+        Assert.AreEqual(0, result.Errors.Count);
+    }
+
+    [TestMethod]
     public async Task Hashing_HonorsPreCanceledTokenBeforeOpeningMissingPath()
     {
         using var cancellation = new CancellationTokenSource();

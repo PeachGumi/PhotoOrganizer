@@ -112,26 +112,29 @@ public sealed class CameraHelperResilienceTests : IDisposable
     {
         if (SkipIfUnsupported()) return;
 
-        using var client = CreateTunedClient("crash-loop");
+        const int restartCap = 3;
+        var markerPath = Path.Combine(_directory, "crash-loop-starts");
+        Environment.SetEnvironmentVariable("FAKE_HELPER_CRASH_MARKER", markerPath);
         try
         {
-            var connectedCount = 0;
-            client.DeviceConnected += _ => Interlocked.Increment(ref connectedCount);
+            using var client = CreateTunedClient("crash-loop", maxConsecutiveUnexpectedExits: restartCap);
             client.Start();
 
             Assert.IsTrue(
                 WaitFor(() => client.IsRestartCapReached, 10000),
                 "A helper that crashes immediately on every start must hit the consecutive-exit cap instead of looping forever.");
 
-            var restartsWhenCapped = Volatile.Read(ref connectedCount);
-            Assert.IsTrue(restartsWhenCapped >= 1, "The device should have been seen at least once before the cap.");
-            await Task.Delay(1500);
-            Assert.AreEqual(restartsWhenCapped, Volatile.Read(ref connectedCount),
+            Assert.AreEqual(restartCap, File.ReadAllLines(markerPath).Length,
+                "The helper must start exactly as many times as the consecutive-exit cap.");
+            await Task.Delay(1500); // Longer than the maximum restart delay.
+            Assert.AreEqual(restartCap, File.ReadAllLines(markerPath).Length,
                 "No further restarts may happen after the cap is reached.");
         }
         finally
         {
             Environment.SetEnvironmentVariable("FAKE_HELPER_BEHAVIOR", null);
+            Environment.SetEnvironmentVariable("FAKE_HELPER_CRASH_MARKER", null);
+            File.Delete(markerPath);
         }
     }
 
@@ -292,10 +295,11 @@ def main():
     emit({""type"": ""ready"", ""version"": ""1""})
 
     if BEHAVIOR == ""crash-loop"":
-        # Announce the camera and die immediately: each restart re-fires deviceAdded,
-        # so the consecutive-exit cap is what keeps a broken helper from spinning forever.
-        emit(DEVICE)
-        sys.stdout.flush()
+        # Count starts independently of stdout delivery before the process exits.
+        if MARKER:
+            with open(MARKER, ""a"") as handle:
+                handle.write(""started\n"")
+                handle.flush()
         os._exit(7)
 
     if BEHAVIOR == ""crash-after-add"":

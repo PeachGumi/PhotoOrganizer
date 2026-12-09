@@ -139,15 +139,15 @@ public sealed class DestinationLibrary
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var sourceInfo = new FileInfo(source);
-            if (!sourceInfo.Exists || sourceInfo.Length <= 0)
-            {
-                return new LookupResult(false, errors);
-            }
-
             if (!PathSafety.TryValidateDirectFilesystemPath(source, out var sourcePathError))
             {
                 errors.Add($"{source}: source path is not direct: {sourcePathError}");
+                return new LookupResult(false, errors);
+            }
+
+            var sourceInfo = new FileInfo(source);
+            if (!sourceInfo.Exists || sourceInfo.Length <= 0)
+            {
                 return new LookupResult(false, errors);
             }
 
