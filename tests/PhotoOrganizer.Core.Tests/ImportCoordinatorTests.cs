@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PhotoOrganizer.Core;
 
@@ -422,6 +423,48 @@ public sealed class ImportCoordinatorTests
         Assert.AreEqual(0, result.Summary.Copied, "A malformed override must be rejected before any copy.");
         Assert.AreEqual(0, Directory.EnumerateFiles(env.DestinationRoot, "*", SearchOption.AllDirectories).Count(),
             "Nothing may reach the destination when the override is malformed.");
+    }
+
+    [TestMethod]
+    public async Task EventDateKey_FromFirstBatchCanPinNextBatchUnderThaiCulture()
+    {
+        using var env = TestEnvironment.Create();
+        env.AddCameraFile("DCIM/first.jpg", "first-batch", new DateTime(2026, 5, 6, 10, 0, 0));
+        var coordinator = env.CreateCoordinator();
+        var previousCulture = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("th-TH");
+            var first = await coordinator.ImportAsync(
+                coordinator.ScanCard(env.CardRoot).Session!, env.DestinationRoot, "Event");
+            Assert.IsTrue(first.IsSafeToReuse, first.Message);
+            Assert.IsNotNull(first.EventDateKey);
+
+            env.AddCameraFile("DCIM/second.jpg", "second-batch", new DateTime(2026, 5, 7, 10, 0, 0));
+            var second = await coordinator.ImportAsync(
+                coordinator.ScanCard(env.CardRoot).Session!, env.DestinationRoot, "Event",
+                eventDateKeyOverride: first.EventDateKey);
+
+            Assert.IsTrue(second.IsSafeToReuse, second.Message);
+            Assert.AreEqual("2026-05-06", second.EventDateKey);
+            Assert.IsTrue(File.Exists(Path.Combine(env.DestinationRoot, "2026", "2026-05-06_Event", "JPG", "second.jpg")));
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = previousCulture;
+        }
+    }
+
+    [TestMethod]
+    [DataRow("a\tb\rc\nd\0e\u007ff\u0085g", "a_b_c_d_e_f_g")]
+    [DataRow("trip.", "trip")]
+    [DataRow("trip . .", "trip")]
+    [DataRow("trip\u3000.", "trip")]
+    [DataRow("...", "")]
+    [DataRow("撮影旅行", "撮影旅行")]
+    public void SanitizeEventName_ProducesPortableComponent(string input, string expected)
+    {
+        Assert.AreEqual(expected, ImportCoordinator.SanitizeEventName(input));
     }
 
     private sealed class InlineProgress(Action<ImportProgress> callback) : IProgress<ImportProgress>

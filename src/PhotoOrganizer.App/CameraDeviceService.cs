@@ -100,6 +100,8 @@ public sealed class CameraHelperClient : ICameraDeviceService
     private readonly SemaphoreSlim _writeLock = new(1, 1);
 
     private Process? _process;
+    private TaskCompletionSource? _helperRecovery;
+    private bool _retiringForCancellation;
     private int _disposed;
     private int _started;
     private int _nextRequestId;
@@ -270,99 +272,124 @@ public sealed class CameraHelperClient : ICameraDeviceService
         var completion = new TaskCompletionSource<CameraHelperProtocol.HelperMessage>(
             TaskCreationOptions.RunContinuationsAsynchronously);
 
-        Process process;
-        lock (_gate)
-        {
-            process = _process ?? throw new IOException("カメラヘルパーが起動していません。");
-            _pending[requestId] = completion;
-        }
-
-        // Requests race a finite deadline: a helper that never answers (stuck inside
-        // ImageCaptureCore, deadlocked scan, ...) must not block the import pipeline
-        // forever. The kill on timeout counts as an unexpected exit for the restart cap.
-        using var deadline = new Timer(
-            static state =>
-            {
-                var (source, request, timedOutProcess, owner) =
-                    ((TaskCompletionSource<CameraHelperProtocol.HelperMessage>, long, Process, CameraHelperClient))state!;
-                lock (owner._gate)
-                {
-                    if (!owner._pending.ContainsKey(request)) return; // answered in time
-                }
-                Trace.WriteLine($"Photo Organizer camera helper did not answer request {request} within the deadline; restarting it.");
-                source.TrySetException(new IOException("カメラヘルパーからの応答が期限までに返りませんでした。"));
-                try
-                {
-                    if (ReferenceEquals(owner._process, timedOutProcess) && !timedOutProcess.HasExited)
-                    {
-                        timedOutProcess.Kill(entireProcessTree: true);
-                    }
-                }
-                catch (Exception exception)
-                {
-                    Trace.WriteLine($"Photo Organizer camera helper kill after deadline failed: {exception.Message}");
-                }
-            },
-            (completion, requestId, process, this),
-            responseTimeout,
-            Timeout.InfiniteTimeSpan);
-
+        CancellationTokenRegistration registration = default;
+        Timer? deadline = null;
         try
         {
-            // stdin is a single stream shared by every request; without serialization two
-            // concurrent writes can interleave and corrupt both JSON lines. The queue drains
-            // even when one request is cancelled because responses are matched by requestId.
+            // A request waiting for stdin or a replacement can be cancelled without retiring a helper.
             await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                await process.StandardInput.WriteLineAsync(commandLine).ConfigureAwait(false);
-                await process.StandardInput.FlushAsync().ConfigureAwait(false);
+                Process process;
+                Task write;
+                while (true)
+                {
+                    Task recovery;
+                    lock (_gate)
+                    {
+                        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (_helperRecovery is null)
+                        {
+                            process = _process ?? throw new IOException("カメラヘルパーが起動していません。");
+                            _pending.Add(requestId, completion);
+                            write = process.StandardInput.WriteLineAsync(commandLine);
+                            break;
+                        }
+                        recovery = _helperRecovery.Task;
+                    }
+                    await recovery.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                try
+                {
+                    // Process.StandardInput auto-flushes. Do not arm retirement until
+                    // the complete JSON line has been submitted to that process.
+                    await write.ConfigureAwait(false);
+                }
+                catch (Exception exception) when (exception is IOException or InvalidOperationException)
+                {
+                    if (!completion.Task.IsCompleted)
+                        throw new IOException("カメラヘルパーへの要求送信に失敗しました。", exception);
+                }
+
+                registration = cancellationToken.Register(() =>
+                    RetireHelperForRequest(process, requestId, completion, cancellationToken));
+                // Catalogs need a deadline; large downloads use their caller's token instead.
+                if (responseTimeout != Timeout.InfiniteTimeSpan)
+                {
+                    deadline = new Timer(_ => RetireHelperForRequest(process, requestId, completion, null),
+                        null, responseTimeout, Timeout.InfiniteTimeSpan);
+                }
             }
             finally
             {
                 _writeLock.Release();
             }
-        }
-        catch (OperationCanceledException)
-        {
-            lock (_gate) _pending.Remove(requestId);
-            throw;
-        }
-        catch (Exception exception)
-        {
-            lock (_gate) _pending.Remove(requestId);
-            throw new IOException("カメラヘルパーへの要求送信に失敗しました。", exception);
-        }
 
-        using var registration = cancellationToken.Register(static state =>
-        {
-            var source = (TaskCompletionSource<CameraHelperProtocol.HelperMessage>)state!;
-            source.TrySetCanceled();
-        }, completion);
-
-        try
-        {
-            // A late response after cancellation is dropped: the pending entry has
-            // already been removed, so the read loop can no longer resolve it.
             return await completion.Task.ConfigureAwait(false);
         }
         finally
         {
+            deadline?.Dispose();
+            registration.Dispose();
             lock (_gate) _pending.Remove(requestId);
         }
     }
 
-    private void StartHelperProcess()
+    private void RetireHelperForRequest(
+        Process process,
+        long requestId,
+        TaskCompletionSource<CameraHelperProtocol.HelperMessage> completion,
+        CancellationToken? cancellationToken)
     {
         lock (_gate)
         {
-            if (Volatile.Read(ref _disposed) != 0) return;
-            if (_process is not null) return;
+            if (Volatile.Read(ref _disposed) != 0 || !ReferenceEquals(_process, process)
+                || !_pending.TryGetValue(requestId, out var pending) || !ReferenceEquals(pending, completion)) return;
+
+            var won = cancellationToken is { } token
+                ? completion.TrySetCanceled(token)
+                : completion.TrySetException(new IOException("カメラヘルパーからの応答が期限までに返りませんでした。"));
+            if (!won || _helperRecovery is not null) return;
+
+            // Block admissions until the exited helper is disposed and its replacement
+            // has started. Kill does not wait for the Exited callback under this lock.
+            _helperRecovery = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _retiringForCancellation = cancellationToken.HasValue;
         }
 
-        Process process;
+        // Never hold _gate across Process APIs that can raise Exited. The captured
+        // instance cannot refer to a replacement even if the original exits here.
         try
         {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+        }
+        catch (InvalidOperationException)
+        {
+            // The process has already exited or disposal won the race.
+        }
+        catch (Exception exception)
+        {
+            Trace.WriteLine($"Photo Organizer camera helper kill failed: {exception.Message}");
+        }
+    }
+
+    private void FinishRecovery()
+    {
+        // Caller holds _gate.
+        _helperRecovery?.TrySetResult();
+        _helperRecovery = null;
+        _retiringForCancellation = false;
+    }
+
+    private void StartHelperProcess()
+    {
+        Process process;
+        lock (_gate)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || _process is not null || _restartCapReached) return;
+
             process = new Process
             {
                 StartInfo = new ProcessStartInfo
@@ -378,30 +405,23 @@ public sealed class CameraHelperClient : ICameraDeviceService
                 }
             };
             process.StartInfo.ArgumentList.Add("serve");
-            process.EnableRaisingEvents = true;
-            process.Exited += OnHelperExited;
-            if (!process.Start())
+            try
             {
-                process.Dispose();
-                throw new IOException("カメラヘルパーを起動できませんでした。");
+                if (!process.Start()) throw new IOException("カメラヘルパーを起動できませんでした。");
             }
-        }
-        catch (Exception exception)
-        {
-            Trace.WriteLine($"Photo Organizer camera helper start failed: {exception}");
-            ScheduleRestart();
-            return;
-        }
-
-        lock (_gate)
-        {
-            if (Volatile.Read(ref _disposed) != 0 || _process is not null)
+            catch (Exception exception)
             {
-                try { process.Kill(entireProcessTree: true); } catch { }
                 process.Dispose();
+                FinishRecovery();
+                Trace.WriteLine($"Photo Organizer camera helper start failed: {exception}");
+                ScheduleRestart();
                 return;
             }
+
             _process = process;
+            FinishRecovery();
+            process.Exited += OnHelperExited;
+            process.EnableRaisingEvents = true;
         }
 
         // stderr is diagnostic-only; drain it so a noisy helper cannot block on a full pipe.
@@ -430,7 +450,7 @@ public sealed class CameraHelperClient : ICameraDeviceService
             while (await process.StandardOutput.ReadLineAsync().ConfigureAwait(false) is { } line)
             {
                 if (Volatile.Read(ref _disposed) != 0) return;
-                HandleLine(line);
+                HandleLine(process, line);
             }
         }
         catch (Exception exception)
@@ -439,7 +459,7 @@ public sealed class CameraHelperClient : ICameraDeviceService
         }
     }
 
-    private void HandleLine(string line)
+    private void HandleLine(Process process, string line)
     {
         var message = CameraHelperProtocol.ParseLine(line);
         if (message is null)
@@ -458,11 +478,11 @@ public sealed class CameraHelperClient : ICameraDeviceService
 
             case "deviceAdded":
                 if (message.Device is null) return;
-                HandleDeviceAdded(message.Device);
+                HandleDeviceAdded(process, message.Device);
                 break;
 
             case "deviceRemoved":
-                if (!string.IsNullOrWhiteSpace(message.DeviceId)) HandleDeviceRemoved(message.DeviceId);
+                if (!string.IsNullOrWhiteSpace(message.DeviceId)) HandleDeviceRemoved(process, message.DeviceId);
                 break;
 
             case "catalog":
@@ -470,9 +490,11 @@ public sealed class CameraHelperClient : ICameraDeviceService
             case "error":
                 if (message.RequestId is { } id)
                 {
-                    TaskCompletionSource<CameraHelperProtocol.HelperMessage>? completion;
-                    lock (_gate) _pending.TryGetValue(id, out completion);
-                    completion?.TrySetResult(message);
+                    lock (_gate)
+                    {
+                        if (ReferenceEquals(_process, process) && _helperRecovery is null
+                            && _pending.TryGetValue(id, out var completion)) completion.TrySetResult(message);
+                    }
                 }
                 break;
 
@@ -482,7 +504,7 @@ public sealed class CameraHelperClient : ICameraDeviceService
         }
     }
 
-    private void HandleDeviceAdded(CameraHelperProtocol.DeviceAddedEvent added)
+    private void HandleDeviceAdded(Process process, CameraHelperProtocol.DeviceAddedEvent added)
     {
         if (!IsMassStorageAllowed(added.Transport)) return;
 
@@ -496,6 +518,7 @@ public sealed class CameraHelperClient : ICameraDeviceService
         var info = new CameraDeviceInfo(added.DeviceId, added.Name, added.Serial, added.PersistentId, transport);
         lock (_gate)
         {
+            if (!ReferenceEquals(_process, process) || _helperRecovery is not null) return;
             _devices[added.DeviceId] = info;
         }
         RaiseSafe(DeviceConnected, info, "deviceConnected");
@@ -504,11 +527,12 @@ public sealed class CameraHelperClient : ICameraDeviceService
     private bool IsMassStorageAllowed(string transport) =>
         !string.Equals(transport, "massStorage", StringComparison.Ordinal) || _allowMassStorage;
 
-    private void HandleDeviceRemoved(string deviceId)
+    private void HandleDeviceRemoved(Process process, string deviceId)
     {
         bool known;
         lock (_gate)
         {
+            if (!ReferenceEquals(_process, process) || _helperRecovery is not null) return;
             known = _devices.Remove(deviceId);
         }
         if (known) RaiseSafe(DeviceDisconnected, deviceId, "deviceDisconnected");
@@ -519,9 +543,15 @@ public sealed class CameraHelperClient : ICameraDeviceService
         if (sender is not Process process) return;
 
         string[] disconnected;
+        int exitCode;
+        bool capped;
+        bool restartImmediately;
         lock (_gate)
         {
-            if (ReferenceEquals(_process, process)) _process = null;
+            if (!ReferenceEquals(_process, process)) return;
+            _process = null;
+            exitCode = SafeExitCode(process);
+            restartImmediately = _retiringForCancellation;
             foreach (var completion in _pending.Values)
             {
                 completion.TrySetException(new IOException("カメラヘルパーが予期せず終了しました。"));
@@ -532,20 +562,17 @@ public sealed class CameraHelperClient : ICameraDeviceService
             // window was a healthy session that happened to end, so the counter resets;
             // a helper that keeps dying quickly is a loop and is capped regardless of
             // whether it emitted "ready" (it always does, right before crashing).
-            try
+            if (!_retiringForCancellation)
             {
-                if (process.StartTime + _stabilityWindow > DateTime.Now)
+                try
+                {
+                    _consecutiveUnexpectedExits = process.StartTime + _stabilityWindow > DateTime.Now
+                        ? _consecutiveUnexpectedExits + 1 : 0;
+                }
+                catch
                 {
                     _consecutiveUnexpectedExits++;
                 }
-                else
-                {
-                    _consecutiveUnexpectedExits = 0;
-                }
-            }
-            catch
-            {
-                _consecutiveUnexpectedExits++;
             }
             if (_consecutiveUnexpectedExits >= _maxConsecutiveUnexpectedExits && !_restartCapReached)
             {
@@ -556,9 +583,10 @@ public sealed class CameraHelperClient : ICameraDeviceService
 
             disconnected = [.. _devices.Keys];
             _devices.Clear();
+            process.Dispose();
+            capped = _restartCapReached;
+            if (capped) FinishRecovery();
         }
-
-        process.Dispose();
 
         // A helper restart rebuilds device sessions from scratch, so every previously
         // reported device is gone even if the physical camera never moved.
@@ -568,15 +596,13 @@ public sealed class CameraHelperClient : ICameraDeviceService
         }
 
         if (Volatile.Read(ref _disposed) != 0) return;
-        bool capped;
-        lock (_gate) capped = _restartCapReached;
         if (capped)
         {
-            Trace.WriteLine($"Photo Organizer camera helper exited (code {SafeExitCode(process)}); not restarting because the consecutive-exit cap was reached.");
+            Trace.WriteLine($"Photo Organizer camera helper exited (code {exitCode}); not restarting because the consecutive-exit cap was reached.");
             return;
         }
-        Trace.WriteLine($"Photo Organizer camera helper exited (code {SafeExitCode(process)}); scheduling restart.");
-        ScheduleRestart();
+        Trace.WriteLine($"Photo Organizer camera helper exited (code {exitCode}); scheduling restart.");
+        ScheduleRestart(restartImmediately);
     }
 
     private static int SafeExitCode(Process process)
@@ -585,15 +611,16 @@ public sealed class CameraHelperClient : ICameraDeviceService
         catch { return -1; }
     }
 
-    private void ScheduleRestart()
+    private void ScheduleRestart(bool immediate = false)
     {
         TimeSpan delay;
         int generation;
         lock (_gate)
         {
             if (Volatile.Read(ref _disposed) != 0 || _restartCapReached) return;
-            delay = _restartDelay;
-            _restartDelay = TimeSpan.FromTicks(Math.Min(_restartDelay.Ticks * 2, _maximumRestartDelay.Ticks));
+            delay = immediate ? TimeSpan.Zero : _restartDelay;
+            if (!immediate)
+                _restartDelay = TimeSpan.FromTicks(Math.Min(_restartDelay.Ticks * 2, _maximumRestartDelay.Ticks));
             generation = ++_restartGeneration;
         }
 
@@ -638,6 +665,7 @@ public sealed class CameraHelperClient : ICameraDeviceService
         {
             process = _process;
             _process = null;
+            FinishRecovery();
             foreach (var completion in _pending.Values)
             {
                 completion.TrySetException(new ObjectDisposedException(nameof(CameraHelperClient)));

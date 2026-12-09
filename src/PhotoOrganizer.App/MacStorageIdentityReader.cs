@@ -162,7 +162,24 @@ internal static class MacStorageIdentityReader
     private const int StatfsFsTypeOffset = 72;   // f_fstypename[16]
     private const int StatfsMntOnOffset = 88;    // f_mntonname[1024]
     private const int StatfsMntFromOffset = 1112; // f_mntfromname[1024]
-    private const int MntNowait = 1;
+
+    // MNT_NOWAIT from <sys/mount.h>. The value 1 would be MNT_WAIT, which syncs
+    // every filesystem first and can block enumeration on an unresponsive server.
+    private const int MntNowait = 2;
+    internal static int GetfsstatFlags => MntNowait;
+
+    internal delegate int GetfsstatNativeDelegate(IntPtr buffer, int bufferSize, int flags);
+
+    /// <summary>
+    /// Selects the correct getfsstat(2) entry point for the process architecture.
+    /// x86_64 libSystem exposes the 64-bit-inode statfs layout this reader decodes
+    /// only through getfsstat$INODE64; its unversioned getfsstat is the legacy
+    /// smaller-struct variant. arm64 libSystem has a single modern unversioned
+    /// getfsstat and no $INODE64 symbol at all, so the suffixed entry point must
+    /// never be referenced there.
+    /// </summary>
+    internal static GetfsstatNativeDelegate ResolveGetfsstat(Architecture architecture) =>
+        architecture == Architecture.X64 ? getfsstatInode64 : getfsstat;
 
     /// <summary>
     /// Enumerates the live kernel mount table with getfsstat(2). DriveInfo does not
@@ -173,13 +190,14 @@ internal static class MacStorageIdentityReader
     {
         if (!OperatingSystem.IsMacOS()) return [];
 
-        var count = getfsstat(IntPtr.Zero, 0, MntNowait);
+        var nativeGetfsstat = ResolveGetfsstat(RuntimeInformation.ProcessArchitecture);
+        var count = nativeGetfsstat(IntPtr.Zero, 0, GetfsstatFlags);
         if (count <= 0) return [];
 
         var buffer = Marshal.AllocHGlobal(StatfsSize * (count + 8));
         try
         {
-            var filled = getfsstat(buffer, StatfsSize * (count + 8), MntNowait);
+            var filled = nativeGetfsstat(buffer, StatfsSize * (count + 8), GetfsstatFlags);
             if (filled <= 0) return [];
 
             var mounts = new List<MacMountInfo>(filled);
@@ -214,7 +232,14 @@ internal static class MacStorageIdentityReader
         return end == 0 ? string.Empty : Encoding.UTF8.GetString(bytes, 0, end);
     }
 
-    [DllImport("libSystem.dylib")] private static extern int getfsstat(IntPtr buffer, int bufferSize, int flags);
+    // The plain symbol is the only getfsstat on arm64. On x86_64 it is the legacy
+    // non-INODE64 variant and must not be used for the 2168-byte layout.
+    [DllImport("libSystem.dylib", EntryPoint = "getfsstat")]
+    private static extern int getfsstat(IntPtr buffer, int bufferSize, int flags);
+    // x86_64 libSystem only; the $INODE64 symbol does not exist on arm64, so this
+    // entry point must never be selected there.
+    [DllImport("libSystem.dylib", EntryPoint = "getfsstat$INODE64")]
+    private static extern int getfsstatInode64(IntPtr buffer, int bufferSize, int flags);
     [DllImport(DiskArbitration)] private static extern IntPtr DASessionCreate(IntPtr allocator);
     [DllImport(DiskArbitration)] private static extern IntPtr DADiskCreateFromVolumePath(IntPtr allocator, IntPtr session, IntPtr path);
     [DllImport(DiskArbitration)] private static extern IntPtr DADiskCopyDescription(IntPtr disk);

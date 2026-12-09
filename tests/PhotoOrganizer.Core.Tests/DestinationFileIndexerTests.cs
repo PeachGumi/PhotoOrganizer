@@ -138,6 +138,36 @@ public sealed class DestinationFileIndexerTests
     }
 
     [TestMethod]
+    public void CancellationFromVolumeBoundaryProviderIsPropagated()
+    {
+        using var temp = new TempDirectory();
+        using var cts = new CancellationTokenSource();
+        var provider = new CancellingBoundaryProvider(cts);
+
+        var error = Assert.ThrowsExactly<OperationCanceledException>(() =>
+            DestinationFileIndexer.Build(temp.Path, provider, requireExistingRoot: true, cts.Token));
+
+        Assert.AreEqual(cts.Token, error.CancellationToken);
+    }
+
+    [TestMethod]
+    public void CancellationDuringScanIsPropagated()
+    {
+        using var temp = new TempDirectory();
+        using var cts = new CancellationTokenSource();
+        for (var i = 0; i < 501; i++)
+        {
+            Directory.CreateDirectory(Path.Combine(temp.Path, $"entry-{i}"));
+        }
+
+        var progress = new InlineProgress(_ => cts.Cancel());
+        var error = Assert.ThrowsExactly<OperationCanceledException>(() =>
+            DestinationFileIndexer.Build(temp.Path, null, requireExistingRoot: true, cts.Token, progress));
+
+        Assert.AreEqual(cts.Token, error.CancellationToken);
+    }
+
+    [TestMethod]
     public async Task ScanProgressIsMonotonicAndCoversEveryEntry()
     {
         using var temp = new TempDirectory();
@@ -244,6 +274,25 @@ public sealed class DestinationFileIndexerTests
 
         Assert.AreEqual(0, result.Errors.Count);
         Assert.AreEqual(1, result.MatchedSources.Count);
+    }
+
+    private sealed class InlineProgress(Action<long> report) : IProgress<long>
+    {
+        public void Report(long value) => report(value);
+    }
+
+    private sealed class CancellingBoundaryProvider(CancellationTokenSource cancellation) : IStorageVolumeProvider
+    {
+        public StringComparison PathComparison => StringComparison.Ordinal;
+
+        public IReadOnlyList<MountedVolumeInfo> GetMountedVolumes()
+        {
+            cancellation.Cancel();
+            cancellation.Token.ThrowIfCancellationRequested();
+            return [];
+        }
+
+        public MountedVolumeInfo? ResolveVolumeForPath(string path) => throw new NotSupportedException();
     }
 
     private sealed class BoundaryProvider(IReadOnlyList<MountedVolumeInfo> volumes) : IStorageVolumeProvider

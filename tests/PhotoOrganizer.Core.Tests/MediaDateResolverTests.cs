@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PhotoOrganizer.Core;
 
@@ -41,6 +42,29 @@ public sealed class MediaDateResolverTests
             result.EarliestDateKey == dateBefore || result.EarliestDateKey == dateAfter,
             $"Unexpected fallback date: {result.EarliestDateKey}");
         Assert.AreEqual(0, result.DateKeys.Count);
+    }
+
+    [TestMethod]
+    public void DateKeys_UseGregorianCalendarUnderThaiCulture()
+    {
+        using var temp = new TempDirectory();
+        var path = AddFile(temp.Path, "photo.jpg", new DateTime(2026, 5, 6, 10, 0, 0));
+        var previousCulture = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("th-TH");
+            var resolver = new MediaDateResolver();
+            var summary = resolver.ResolveDateSummary([path]);
+
+            Assert.AreEqual("2026-05-06", resolver.ResolveDateKey([path]));
+            CollectionAssert.AreEqual(new[] { "2026-05-06" }, resolver.ResolveDateKeys([path]).ToArray());
+            Assert.AreEqual("2026-05-06", summary.EarliestDateKey);
+            CollectionAssert.AreEqual(new[] { "2026-05-06" }, summary.DateKeys.ToArray());
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = previousCulture;
+        }
     }
 
     // EXIF priority: DateTimeOriginal -> DateTimeDigitized -> file last-write time.

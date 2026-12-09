@@ -66,6 +66,86 @@ public sealed class ParallelHashingOptimizationTests
             $"Hashing exceeded the configured bound (max={hasher.MaxConcurrency}).");
     }
 
+    [TestMethod]
+    public async Task FinalVerifier_DoesNotOverlapDurabilityWithSamePathPostSyncHash()
+    {
+        using var temp = new TempDirectory();
+        var first = temp.WriteSource("a.jpg", "same-payload");
+        var second = temp.WriteSource("b.jpg", "same-payload");
+        var destination = temp.WriteDestination("existing.jpg", "same-payload");
+        var probe = new SharedCandidateProbe(destination, second);
+
+        var result = await new FormatSafetyVerifier(
+                new MediaClassifier(), hasher: probe, durability: probe, maxDegreeOfParallelism: 2)
+            .VerifyAsync([first, second], temp.Destination);
+
+        Assert.IsTrue(result.IsSafe, string.Join(Environment.NewLine, result.Errors));
+        Assert.AreEqual(2, probe.DurabilityCalls);
+    }
+
+    [TestMethod]
+    public async Task FinalVerifier_RealDurabilityAndHashingVerifySharedBackupInParallel()
+    {
+        using var temp = new TempDirectory();
+        var sources = Enumerable.Range(0, 8)
+            .Select(index => temp.WriteSource($"source-{index:D2}.jpg", "same-payload"))
+            .ToArray();
+        temp.WriteDestination("existing.jpg", "same-payload");
+
+        var result = await new FormatSafetyVerifier(new MediaClassifier(), maxDegreeOfParallelism: 4)
+            .VerifyAsync(sources, temp.Destination);
+
+        Assert.IsTrue(result.IsSafe, string.Join(Environment.NewLine, result.Errors));
+        Assert.AreEqual(sources.Length, result.Verified);
+    }
+
+    private sealed class SharedCandidateProbe(string destination, string secondSource) : IFileHasher, IFileDurabilityService
+    {
+        private readonly TaskCompletionSource _firstPostSyncHashStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _secondDurabilityStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _destinationHashes;
+        private int _durabilityCalls;
+
+        public int DurabilityCalls => Volatile.Read(ref _durabilityCalls);
+
+        public async Task<string> Sha256Async(string path, CancellationToken cancellationToken = default)
+        {
+            if (path == secondSource)
+            {
+                // The second source attempts its proof only once the first post-sync read has started.
+                await _firstPostSyncHashStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+            }
+
+            if (path == destination && Interlocked.Increment(ref _destinationHashes) == 2)
+            {
+                _firstPostSyncHashStarted.SetResult();
+                // Without serialization, the second writer attempts to open during this read.
+                var readWindow = Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken);
+                await Task.WhenAny(readWindow, _secondDurabilityStarted.Task);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_secondDurabilityStarted.Task.IsCompleted)
+                {
+                    throw new IOException("Durability attempted during the first post-sync read.");
+                }
+            }
+
+            return "matching-hash";
+        }
+
+        public DurabilityResult EnsureDurable(string filePath)
+        {
+            if (Interlocked.Increment(ref _durabilityCalls) == 2)
+            {
+                _secondDurabilityStarted.SetResult();
+            }
+
+            return new DurabilityResult(true);
+        }
+
+        public FinalizeFileResult FinalizeNewFile(string temporaryPath, string finalPath, DateTime lastWriteUtc) =>
+            throw new NotSupportedException();
+    }
+
     private sealed class TrackingHasher(TimeSpan delay) : IFileHasher
     {
         private readonly ConcurrentDictionary<string, int> _calls = new(PathComparerForTests);

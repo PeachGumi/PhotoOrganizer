@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PhotoOrganizer.App;
 using PhotoOrganizer.Core;
@@ -69,9 +71,12 @@ public sealed class CameraWorkflowTests
         {
             if (item.Size <= 0) return [];
             var content = new byte[item.Size];
-            for (var index = 0; index < content.Length; index++)
+            // Keep fixture bytes stable across test hosts and avoid spuriously
+            // making unrelated same-size items byte-identical.
+            var digest = SHA256.HashData(Encoding.UTF8.GetBytes(item.ItemId));
+            for (var offset = 0; offset < content.Length; offset += digest.Length)
             {
-                content[index] = (byte)((item.ItemId.GetHashCode() + index) % 251);
+                digest.AsSpan(0, Math.Min(digest.Length, content.Length - offset)).CopyTo(content.AsSpan(offset));
             }
             return content;
         }
@@ -659,6 +664,17 @@ public sealed class CameraWorkflowTests
     });
 
     [TestMethod]
+    public void FakeCameraContent_DistinctSameSizeItemsDoNotBecomeDuplicates()
+    {
+        var payloads = Enumerable.Range(0, 1024)
+            .Select(i => CameraEnvironment.Item($"it-{i}", "IMG.JPG", 100))
+            .Select(item => Convert.ToHexString(FakeCameraDeviceService.FakeContent(item)))
+            .ToArray();
+
+        Assert.AreEqual(payloads.Length, payloads.Distinct(StringComparer.Ordinal).Count());
+    }
+
+    [TestMethod]
     public async Task CameraImport_LeadingDuplicateOnlyBatches_EventFolderKeyedByFirstNewCopy() => await RunCoreDependentTest(async environment =>
     {
         // The leading batches contain only already-imported photos; new media first
@@ -698,7 +714,7 @@ public sealed class CameraWorkflowTests
         foreach (var name in new[] { "IMG_n1.JPG", "IMG_n2.JPG" })
         {
             Assert.AreEqual(1, Directory.EnumerateFiles(eventFolders[0], name, SearchOption.AllDirectories).Count(),
-                $"{name} must exist exactly once inside the single event folder.");
+                $"{name} must exist exactly once inside the single event folder. {viewModel.LogText}");
         }
         StringAssert.Contains(viewModel.CameraDetailText.Replace('\\', '/'), "2026-12-05_テスト撮影",
             "The completion text must keep pointing at the real event folder even though the final batch copied nothing new.");
@@ -728,7 +744,52 @@ public sealed class CameraWorkflowTests
                 .EnumerateDirectories(environment.DestinationPath, "*_テスト撮影", SearchOption.AllDirectories)
                 .Count(),
             "When every batch is duplicates only, no new event folder may be created.");
+        StringAssert.Contains(viewModel.CameraDetailText, "新規コピーなし・既存コピーを検証済み");
+        StringAssert.Contains(viewModel.LogText, "新規コピーなし・既存コピーを検証済み");
+        StringAssert.Contains(viewModel.LogText, "警告: Skipped 1 file(s) already proven byte-identical");
+        Assert.IsFalse(viewModel.CameraDetailText.Contains("、保存先 ", StringComparison.Ordinal));
+        Assert.IsFalse(viewModel.LogText.Contains("、保存先 ", StringComparison.Ordinal));
     });
+
+    [TestMethod]
+    public async Task CameraImport_FlushOnlyInFirstBatch_IsReportedAfterFullSyncBatch() => await RunCoreDependentTest(async environment =>
+    {
+        var first = CameraEnvironment.Item("it-1", "IMG_0001.JPG", 100);
+        var second = CameraEnvironment.Item("it-2", "IMG_0002.JPG", 101);
+        SeedDestinationCopy(environment, first, "existing-flush-only.JPG");
+        SeedDestinationCopy(environment, second, "existing-full-sync.JPG");
+        using var viewModel = environment.CreateViewModel();
+        viewModel.CameraImportCoordinatorOverride = new ImportCoordinator(
+            new MediaClassifier([".arw"]), environment.Sessions,
+            new CameraCardRootResolver(environment.VolumeProvider), environment.VolumeProvider,
+            new MixedDurability());
+        environment.Service.SetCatalog([first, second]);
+        viewModel.CameraMaxBatchBytes = 150;
+        viewModel.EventName = "テスト撮影";
+
+        await ConnectAndStartManually(viewModel, environment.Service);
+        Assert.IsTrue(await WaitForAsync(() => !viewModel.IsBusy && environment.Service.DownloadCalls == 2, 20000),
+            viewModel.LogText);
+        StringAssert.Contains(viewModel.CameraDetailText, "新規コピーなし・既存コピーを検証済み");
+        foreach (var text in new[] { viewModel.CameraDetailText, viewModel.LogText })
+        {
+            Assert.AreEqual(2, text.Split("F_FULLFSYNC", StringSplitOptions.None).Length,
+                "The weaker durability must be reported exactly once.");
+            StringAssert.Contains(text, "fsync");
+            StringAssert.Contains(text, "保存先ストレージに依存");
+        }
+    });
+
+    private sealed class MixedDurability : IFileDurabilityService
+    {
+        public FinalizeFileResult FinalizeNewFile(string temporaryPath, string finalPath, DateTime lastWriteUtc) =>
+            throw new InvalidOperationException("This fixture must not copy new files.");
+
+        public DurabilityResult EnsureDurable(string filePath) => new(true,
+            Level: Path.GetFileName(filePath) == "existing-flush-only.JPG"
+                ? DurabilityLevel.FlushOnly
+                : DurabilityLevel.FullSync);
+    }
 
     [TestMethod]
     public async Task CameraImport_MovFile_DateFolderUsesCameraModifiedNotTransferTime() => await RunCoreDependentTest(async environment =>

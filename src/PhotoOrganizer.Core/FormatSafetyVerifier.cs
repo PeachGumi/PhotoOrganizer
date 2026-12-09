@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+
 namespace PhotoOrganizer.Core;
 
 public sealed record FormatVerificationResult(
@@ -148,6 +150,7 @@ public sealed class FormatSafetyVerifier
         // Memoizes only the pre-hash candidate path validations within this
         // invocation. The post-durability re-validations never use it.
         var validationCache = new PathValidationCache();
+        using var candidateLocks = new CandidateProofLocks();
         var results = new SourceVerificationResult[supported.Length];
 
         if (_maxDegreeOfParallelism == 1)
@@ -160,6 +163,7 @@ public sealed class FormatSafetyVerifier
                     destinationIndex.FilesBySize,
                     destinationHashCache,
                     validationCache,
+                    candidateLocks,
                     cancellationToken).ConfigureAwait(false);
             }
         }
@@ -181,6 +185,7 @@ public sealed class FormatSafetyVerifier
                         destinationIndex.FilesBySize,
                         destinationHashCache,
                         validationCache,
+                        candidateLocks,
                         token).ConfigureAwait(false);
                 }).ConfigureAwait(false);
         }
@@ -212,6 +217,7 @@ public sealed class FormatSafetyVerifier
         Dictionary<long, List<string>> filesBySize,
         AsyncHashCache destinationHashCache,
         PathValidationCache validationCache,
+        CandidateProofLocks candidateLocks,
         CancellationToken cancellationToken)
     {
         var errors = new List<string>();
@@ -261,7 +267,6 @@ public sealed class FormatSafetyVerifier
                     // Pre-hash validation is memoized within this invocation only. Any
                     // replacement after this point is caught by the unmemoized re-validation
                     // after durable synchronization, before the candidate can prove reuse.
-                    string? candidatePathError;
                     var preValidation = validationCache.Validate(candidate);
                     if (!preValidation.Valid)
                     {
@@ -281,28 +286,42 @@ public sealed class FormatSafetyVerifier
                         continue;
                     }
 
-                    // A cache-readable SHA match is not sufficient for SD reuse.
-                    // Synchronize the matched independent destination first.
-                    var durability = _durability.EnsureDurable(candidate);
-                    if (!durability.Success)
+                    // The durability writer and post-sync reader use restrictive sharing.
+                    // Serialize this proof only for the same candidate; unrelated paths can overlap.
+                    var proofLock = candidateLocks.ForPath(candidate);
+                    await proofLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    DurabilityResult durability;
+                    string postDurabilityHash;
+                    try
                     {
-                        errors.Add($"{candidate}: {durability.Error ?? "durable destination commit failed"}");
-                        continue;
-                    }
+                        // A cache-readable SHA match is not sufficient for SD reuse.
+                        // Synchronize the matched independent destination first.
+                        durability = _durability.EnsureDurable(candidate);
+                        if (!durability.Success)
+                        {
+                            errors.Add($"{candidate}: {durability.Error ?? "durable destination commit failed"}");
+                            continue;
+                        }
 
-                    if (!PathSafety.TryValidateDirectFilesystemPath(candidate, out candidatePathError))
+                        string? candidatePathError;
+                        if (!PathSafety.TryValidateDirectFilesystemPath(candidate, out candidatePathError))
+                        {
+                            errors.Add($"{candidate}: destination path changed during durable verification: {candidatePathError}");
+                            continue;
+                        }
+
+                        // Hash again *after* durable synchronization. Another process
+                        // may have replaced or modified the candidate between the first
+                        // hash handle closing and the durability handle opening. The
+                        // earlier hash is therefore only a prefilter, never final proof.
+                        postDurabilityHash = await _hasher
+                            .Sha256Async(candidate, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    finally
                     {
-                        errors.Add($"{candidate}: destination path changed during durable verification: {candidatePathError}");
-                        continue;
+                        proofLock.Release();
                     }
-
-                    // Hash again *after* durable synchronization. Another process
-                    // may have replaced or modified the candidate between the first
-                    // hash handle closing and the durability handle opening. The
-                    // earlier hash is therefore only a prefilter, never final proof.
-                    var postDurabilityHash = await _hasher
-                        .Sha256Async(candidate, cancellationToken)
-                        .ConfigureAwait(false);
 
                     if (!string.Equals(sourceHash, postDurabilityHash, StringComparison.Ordinal))
                     {
@@ -421,6 +440,25 @@ public sealed class FormatSafetyVerifier
         }
 
         return merged;
+    }
+
+    private sealed class CandidateProofLocks : IDisposable
+    {
+        private readonly ConcurrentDictionary<string, Lazy<SemaphoreSlim>> _byPath = new(StringComparer.OrdinalIgnoreCase);
+
+        public SemaphoreSlim ForPath(string path) =>
+            _byPath.GetOrAdd(Path.GetFullPath(path), static _ => new Lazy<SemaphoreSlim>(() => new SemaphoreSlim(1, 1))).Value;
+
+        public void Dispose()
+        {
+            foreach (var proofLock in _byPath.Values)
+            {
+                if (proofLock.IsValueCreated)
+                {
+                    proofLock.Value.Dispose();
+                }
+            }
+        }
     }
 
     private sealed record SourceVerificationResult(bool Matched, IReadOnlyList<string> Errors, bool FlushOnly = false);

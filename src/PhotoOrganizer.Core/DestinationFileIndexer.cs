@@ -67,7 +67,7 @@ internal static class DestinationFileIndexer
         {
             guard = VolumeTraversalGuard.Create(root, volumeProvider);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return new DestinationFileIndex(
                 [],
@@ -105,7 +105,7 @@ internal static class DestinationFileIndexer
             {
                 entries = new DirectoryInfo(current).EnumerateFileSystemInfos().ToArray();
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 worker.Errors.Add($"{current}: {ex.Message}");
                 return;
@@ -149,7 +149,7 @@ internal static class DestinationFileIndexer
                     }
                     candidates.Add(file.FullName);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     worker.Errors.Add($"{entry.FullName}: {ex.Message}");
                 }

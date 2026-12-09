@@ -15,6 +15,8 @@ public sealed partial class MainWindowViewModel
     private string _cameraDetailText = string.Empty;
     private string? _activeCameraImportDeviceId;
 
+    internal ImportCoordinator? CameraImportCoordinatorOverride { get; set; }
+
     /// <summary>Upper bound of one staged batch; tests shrink it to exercise multi-batch runs.</summary>
     internal long CameraMaxBatchBytes { get; set; } = CameraImportPlanner.DefaultMaxBatchBytes;
 
@@ -352,6 +354,9 @@ public sealed partial class MainWindowViewModel
                 return;
             }
 
+            var coordinator = CameraImportCoordinatorOverride ?? _coordinator;
+            var fullSyncUnsupported = false;
+            const string fullSyncWarning = "保存先が完全同期（F_FULLFSYNC）非対応のため、fsync までの書き出しで検証しました。デバイスへの書き込み完了は保存先ストレージに依存します。";
             var copiedTotal = 0;
             var existingTotal = 0;
             var failedTotal = 0;
@@ -552,7 +557,7 @@ public sealed partial class MainWindowViewModel
                 try
                 {
                     scan = await Task.Run(
-                        () => _coordinator.ScanStagedCameraFolder(batchRoot, importCancellation.Token),
+                        () => coordinator.ScanStagedCameraFolder(batchRoot, importCancellation.Token),
                         importCancellation.Token).ConfigureAwait(true);
                 }
                 catch (OperationCanceledException) { throw; }
@@ -594,7 +599,7 @@ public sealed partial class MainWindowViewModel
                     // (minutes on a NAS) before its first await. It must run off the UI thread,
                     // exactly like the SD card import path.
                     result = await Task.Run(
-                        () => _coordinator.ImportAsync(
+                        () => coordinator.ImportAsync(
                             session,
                             destination,
                             eventName,
@@ -616,6 +621,15 @@ public sealed partial class MainWindowViewModel
                 copiedTotal += result.Summary.Copied;
                 existingTotal += result.Summary.SkippedAlreadyBackedUp;
                 failedTotal += result.Summary.Failed;
+                var batchFlushOnly = result.IsSafeToReuse && result.Verification?.FullSyncUnsupported == true;
+                foreach (var warning in result.Summary.Warnings)
+                {
+                    // Report the structured durability result once, independently of the summary warnings.
+                    if (batchFlushOnly && warning.StartsWith("保存先が完全同期（F_FULLFSYNC）非対応", StringComparison.Ordinal)) continue;
+                    AppendLog($"警告: {warning}");
+                }
+                if (batchFlushOnly && !fullSyncUnsupported) AppendLog($"警告: {fullSyncWarning}");
+                fullSyncUnsupported |= batchFlushOnly;
                 foreach (var error in result.Summary.Errors.Take(5)) AppendLog($"エラー: {error}");
 
                 if (!result.IsSafeToReuse)
@@ -647,9 +661,14 @@ public sealed partial class MainWindowViewModel
 
             if (_disposed) return;
             var summary = $"コピー {copiedTotal} / 既存一致 {existingTotal} / 失敗 {failedTotal} / 対象外 {plan.SkippedUnsupported} 件 / 不正 {plan.SkippedUnusable} 件";
-            CameraDetailText = $"前回の取り込み: {summary}、保存先 {lastBasePath}";
+            var completion = string.IsNullOrWhiteSpace(lastBasePath)
+                ? $"新規コピーなし・既存コピーを検証済み。{summary}"
+                : $"{summary}、保存先 {lastBasePath}";
+            CameraDetailText = fullSyncUnsupported
+                ? $"前回の取り込み: {completion}。{fullSyncWarning}"
+                : $"前回の取り込み: {completion}";
             SetProgressState("カメラ取り込み完了");
-            AppendLog($"カメラ取り込み完了: {summary}、保存先 {lastBasePath}");
+            AppendLog($"カメラ取り込み完了: {completion}");
         }
         catch (OperationCanceledException)
         {

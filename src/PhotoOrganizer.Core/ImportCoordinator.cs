@@ -626,8 +626,14 @@ public sealed class ImportCoordinator
         var invalid = Path.GetInvalidFileNameChars()
             .Concat(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
             .ToHashSet();
-        var sanitized = new string(name.Select(ch => invalid.Contains(ch) ? '_' : ch).ToArray());
-        return sanitized.Trim();
+        var sanitized = new string(name.Select(ch => invalid.Contains(ch) || char.IsControl(ch) ? '_' : ch).ToArray());
+        var trimmed = sanitized.Trim();
+        var length = trimmed.Length;
+        while (length > 0 && (trimmed[length - 1] == '.' || char.IsWhiteSpace(trimmed[length - 1])))
+        {
+            length--;
+        }
+        return trimmed[..length];
     }
 
     private bool StorageMatches(

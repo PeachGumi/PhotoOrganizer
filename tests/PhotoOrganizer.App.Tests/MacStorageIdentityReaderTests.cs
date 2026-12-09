@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Xml.Linq;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -138,6 +139,64 @@ public sealed class MacStorageIdentityReaderTests
         Assert.IsFalse(MacNetworkVolumeIdentity.IsNetworkFileSystemType("hfs"));
         Assert.IsFalse(MacNetworkVolumeIdentity.IsNetworkFileSystemType("exfat"));
         Assert.IsFalse(MacNetworkVolumeIdentity.IsNetworkFileSystemType(""));
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("macos")]
+    [TestMethod]
+    public void MntNowait_MatchesSysMountHeaderValue()
+    {
+        // <sys/mount.h>: MNT_WAIT is 1 and MNT_NOWAIT is 2. Passing 1 would make
+        // every enumeration sync each filesystem first and can block on an
+        // unresponsive network server.
+        Assert.AreEqual(2, MacStorageIdentityReader.GetfsstatFlags);
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("macos")]
+    [TestMethod]
+    public void GetfsstatResolution_X64UsesInode64EntryPoint()
+    {
+        // The 64-bit-inode statfs layout exists on x86_64 libSystem only as
+        // getfsstat$INODE64; the unversioned x86_64 symbol writes the legacy
+        // smaller struct, so x64 must never resolve to the plain entry point.
+        var x64 = MacStorageIdentityReader.ResolveGetfsstat(Architecture.X64);
+        var plain = MacStorageIdentityReader.ResolveGetfsstat(Architecture.Arm64);
+
+        Assert.AreNotSame(plain, x64);
+        Assert.AreSame(x64, MacStorageIdentityReader.ResolveGetfsstat(Architecture.X64),
+            "The resolution must be deterministic for a given architecture.");
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("macos")]
+    [TestMethod]
+    public void GetfsstatResolution_Arm64UsesUnversionedEntryPoint()
+    {
+        // arm64 libSystem has no getfsstat$INODE64 symbol at all, so any
+        // non-x64 architecture must resolve to the plain getfsstat entry point.
+        var arm64 = MacStorageIdentityReader.ResolveGetfsstat(Architecture.Arm64);
+
+        Assert.AreSame(arm64, MacStorageIdentityReader.ResolveGetfsstat(Architecture.X86),
+            "Non-x64 architectures share the single modern unversioned getfsstat.");
+        Assert.AreSame(arm64, MacStorageIdentityReader.ResolveGetfsstat(Architecture.Arm64),
+            "The resolution must be deterministic for a given architecture.");
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("macos")]
+    [TestMethod]
+    public void GetfsstatResolution_MatchesRunningProcessArchitecture()
+    {
+        // Rosetta-translated processes report X64 and therefore must keep using
+        // the $INODE64 entry point their libSystem provides; only a native arm64
+        // process may use the unversioned symbol.
+        var resolved = MacStorageIdentityReader.ResolveGetfsstat(RuntimeInformation.ProcessArchitecture);
+
+        if (RuntimeInformation.ProcessArchitecture == Architecture.X64)
+        {
+            Assert.AreSame(MacStorageIdentityReader.ResolveGetfsstat(Architecture.X64), resolved);
+        }
+        else
+        {
+            Assert.AreSame(MacStorageIdentityReader.ResolveGetfsstat(Architecture.Arm64), resolved);
+        }
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("macos")]

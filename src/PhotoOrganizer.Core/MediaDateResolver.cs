@@ -1,3 +1,4 @@
+using System.Globalization;
 using MetadataExtractor;
 using MetadataExtractor.Formats.Exif;
 
@@ -27,13 +28,13 @@ public sealed class MediaDateResolver
     public string ResolveDateKey(IEnumerable<string> files)
     {
         var dates = files.Select(ResolveDate).OrderBy(date => date).ToArray();
-        return (dates.Length == 0 ? DateTime.Now : dates[0]).ToString("yyyy-MM-dd");
+        return (dates.Length == 0 ? DateTime.Now : dates[0]).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
     }
 
     public IReadOnlyList<string> ResolveDateKeys(IEnumerable<string> files)
     {
         return files
-            .Select(path => ResolveDate(path).ToString("yyyy-MM-dd"))
+            .Select(path => ResolveDate(path).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture))
             .Distinct(StringComparer.Ordinal)
             .OrderBy(key => key, StringComparer.Ordinal)
             .ToArray();
@@ -54,10 +55,10 @@ public sealed class MediaDateResolver
                 earliest = date;
             }
 
-            dateKeys.Add(date.ToString("yyyy-MM-dd"));
+            dateKeys.Add(date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
         }
 
-        var earliestDateKey = (earliest ?? DateTime.Now).ToString("yyyy-MM-dd");
+        var earliestDateKey = (earliest ?? DateTime.Now).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         return new MediaDateResolutionResult(
             earliestDateKey,
             dateKeys.OrderBy(key => key, StringComparer.Ordinal).ToArray());
