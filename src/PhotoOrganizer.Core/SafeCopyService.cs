@@ -29,6 +29,16 @@ public sealed class SafeCopyService
         string destinationDirectory,
         CancellationToken cancellationToken = default)
     {
+        using var destinationGate = new DestinationPathGate();
+        return await CopyAsync(sourcePath, destinationDirectory, destinationGate, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task<CopyResult> CopyAsync(
+        string sourcePath,
+        string destinationDirectory,
+        DestinationPathGate destinationGate,
+        CancellationToken cancellationToken)
+    {
         string? temporaryPathForCleanup = null;
 
         try
@@ -150,6 +160,7 @@ public sealed class SafeCopyService
                 destinationDirectory,
                 sourceSize,
                 sourceHashDuringCopy,
+                destinationGate,
                 cancellationToken).ConfigureAwait(false);
 
             if (resolution.IsDuplicate)
@@ -160,7 +171,7 @@ public sealed class SafeCopyService
                 }
 
                 temporaryPathForCleanup = null;
-                return await VerifyExistingDuplicateAsync(resolution.Path, sourceSize, sourceHashDuringCopy, cancellationToken)
+                return await VerifyExistingDuplicateAsync(resolution.Path, sourceSize, sourceHashDuringCopy, destinationGate, cancellationToken)
                     .ConfigureAwait(false);
             }
 
@@ -193,6 +204,7 @@ public sealed class SafeCopyService
                     destinationDirectory,
                     sourceSize,
                     sourceHashDuringCopy,
+                    destinationGate,
                     cancellationToken).ConfigureAwait(false);
 
                 if (resolution.IsDuplicate)
@@ -203,7 +215,7 @@ public sealed class SafeCopyService
                     }
 
                     temporaryPathForCleanup = null;
-                    return await VerifyExistingDuplicateAsync(resolution.Path, sourceSize, sourceHashDuringCopy, cancellationToken)
+                    return await VerifyExistingDuplicateAsync(resolution.Path, sourceSize, sourceHashDuringCopy, destinationGate, cancellationToken)
                         .ConfigureAwait(false);
                 }
 
@@ -221,8 +233,7 @@ public sealed class SafeCopyService
                 return new CopyResult(CopyStatus.Failed, finalPath, "Final copy size verification failed.");
             }
 
-            var finalHash = await Hashing
-                .Sha256Async(finalPath, cancellationToken)
+            var finalHash = await HashDestinationAsync(finalPath, destinationGate, cancellationToken)
                 .ConfigureAwait(false);
 
             // Re-check after the read as well. A replacement between the first
@@ -317,8 +328,10 @@ public sealed class SafeCopyService
     }
 
     private async Task<CopyResult> VerifyExistingDuplicateAsync(
-        string path, long sourceSize, string sourceHash, CancellationToken cancellationToken)
+        string path, long sourceSize, string sourceHash, DestinationPathGate destinationGate,
+        CancellationToken cancellationToken)
     {
+        using var proof = await destinationGate.EnterAsync(path, cancellationToken).ConfigureAwait(false);
         if (!PathSafety.TryValidateDirectFilesystemPath(path, out var pathError))
         {
             return new CopyResult(CopyStatus.Failed, path, $"Existing duplicate path is not direct: {pathError}");
@@ -395,11 +408,19 @@ public sealed class SafeCopyService
         }
     }
 
+    private static async Task<string> HashDestinationAsync(
+        string path, DestinationPathGate destinationGate, CancellationToken cancellationToken)
+    {
+        using var read = await destinationGate.EnterAsync(path, cancellationToken).ConfigureAwait(false);
+        return await Hashing.Sha256Async(path, cancellationToken).ConfigureAwait(false);
+    }
+
     private async Task<(string Path, bool IsDuplicate)> ResolveDestinationAsync(
         string sourcePath,
         string destinationDirectory,
         long sourceSize,
         string sourceHash,
+        DestinationPathGate destinationGate,
         CancellationToken cancellationToken)
     {
         var fileName = Path.GetFileNameWithoutExtension(sourcePath);
@@ -446,7 +467,7 @@ public sealed class SafeCopyService
                 continue;
             }
 
-            var candidateHash = await Hashing.Sha256Async(candidate, cancellationToken).ConfigureAwait(false);
+            var candidateHash = await HashDestinationAsync(candidate, destinationGate, cancellationToken).ConfigureAwait(false);
 
             // Remember the measured hash whenever the file demonstrably did not
             // change during the read. This both repairs stale entries and avoids

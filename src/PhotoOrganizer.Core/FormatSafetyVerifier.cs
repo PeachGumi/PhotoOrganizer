@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-
 namespace PhotoOrganizer.Core;
 
 public sealed record FormatVerificationResult(
@@ -150,7 +148,7 @@ public sealed class FormatSafetyVerifier
         // Memoizes only the pre-hash candidate path validations within this
         // invocation. The post-durability re-validations never use it.
         var validationCache = new PathValidationCache();
-        using var candidateLocks = new CandidateProofLocks();
+        using var candidateLocks = new DestinationPathGate();
         var results = new SourceVerificationResult[supported.Length];
 
         if (_maxDegreeOfParallelism == 1)
@@ -217,7 +215,7 @@ public sealed class FormatSafetyVerifier
         Dictionary<long, List<string>> filesBySize,
         AsyncHashCache destinationHashCache,
         PathValidationCache validationCache,
-        CandidateProofLocks candidateLocks,
+        DestinationPathGate candidateLocks,
         CancellationToken cancellationToken)
     {
         var errors = new List<string>();
@@ -440,25 +438,6 @@ public sealed class FormatSafetyVerifier
         }
 
         return merged;
-    }
-
-    private sealed class CandidateProofLocks : IDisposable
-    {
-        private readonly ConcurrentDictionary<string, Lazy<SemaphoreSlim>> _byPath = new(StringComparer.OrdinalIgnoreCase);
-
-        public SemaphoreSlim ForPath(string path) =>
-            _byPath.GetOrAdd(Path.GetFullPath(path), static _ => new Lazy<SemaphoreSlim>(() => new SemaphoreSlim(1, 1))).Value;
-
-        public void Dispose()
-        {
-            foreach (var proofLock in _byPath.Values)
-            {
-                if (proofLock.IsValueCreated)
-                {
-                    proofLock.Value.Dispose();
-                }
-            }
-        }
     }
 
     private sealed record SourceVerificationResult(bool Matched, IReadOnlyList<string> Errors, bool FlushOnly = false);

@@ -400,6 +400,7 @@ public sealed class ImportCoordinator
                 }
             }
 
+            using var destinationGate = new DestinationPathGate();
             for (var batchStart = 0; batchStart < pending.Length; batchStart += MaxConcurrentIoOperations)
             {
                 var batchEnd = Math.Min(batchStart + MaxConcurrentIoOperations, pending.Length);
@@ -444,6 +445,7 @@ public sealed class ImportCoordinator
                         batch.Add(CopyPendingAsync(
                             source,
                             Path.Combine(basePath, MediaClassifier.FolderName(kind.Value)),
+                            destinationGate,
                             cancellationToken));
                     }
 
@@ -649,10 +651,11 @@ public sealed class ImportCoordinator
     private async Task<PendingCopyResult> CopyPendingAsync(
         string source,
         string destinationDirectory,
+        DestinationPathGate destinationGate,
         CancellationToken cancellationToken)
     {
         var result = await _copyService
-            .CopyAsync(source, destinationDirectory, cancellationToken)
+            .CopyAsync(source, destinationDirectory, destinationGate, cancellationToken)
             .ConfigureAwait(false);
         return new PendingCopyResult(source, result);
     }

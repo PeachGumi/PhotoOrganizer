@@ -113,6 +113,71 @@ public sealed class ImportCoordinatorTests
     }
 
     [TestMethod]
+    public async Task ConcurrentPendingCopies_ProveSameDestinationWithoutSharingViolations()
+    {
+        using var env = TestEnvironment.Create();
+        var date = new DateTime(2026, 2, 4);
+        var first = env.AddCameraFile("DCIM/A/photo.jpg", "same-payload", date);
+        var second = env.AddCameraFile("DCIM/B/photo.jpg", "same-payload", date);
+        var folder = Path.Combine(env.DestinationRoot, "2026", "2026-02-04_Sample", "JPG");
+        var existing = Path.Combine(folder, "photo.jpg");
+        var durability = new ExclusiveDuplicateDurability();
+        var coordinator = env.CreateCoordinator(durability);
+        var scan = coordinator.ScanCard(env.CardRoot);
+        var progress = new InlineProgress(update =>
+        {
+            if (update.Phase == ImportProgressPhase.Copying && update.Current == 0)
+            {
+                // Make both copies pending at lookup time, but give them the same collision candidate.
+                Directory.CreateDirectory(folder);
+                File.Copy(first, existing, overwrite: false);
+            }
+        });
+
+        var result = await coordinator.ImportAsync(scan.Session!, env.DestinationRoot, "Sample", progress: progress);
+
+        Assert.IsTrue(result.IsSafeToReuse, $"{result.Message}: {string.Join(" | ", result.Summary.Errors)}");
+        Assert.AreEqual(0, result.Summary.Copied);
+        Assert.AreEqual(2, result.Summary.SkippedAlreadyBackedUp);
+        Assert.AreEqual(0, result.Summary.Failed);
+        Assert.AreEqual(0, durability.Conflicts);
+        CollectionAssert.AreEqual(new[] { existing }, Directory.GetFiles(folder));
+        Assert.AreEqual("same-payload", File.ReadAllText(existing));
+        Assert.AreEqual("same-payload", File.ReadAllText(first));
+        Assert.AreEqual("same-payload", File.ReadAllText(second));
+    }
+
+    private sealed class ExclusiveDuplicateDurability : IFileDurabilityService
+    {
+        private int _attempts;
+        private int _conflicts;
+        public int Conflicts => Volatile.Read(ref _conflicts);
+
+        public FinalizeFileResult FinalizeNewFile(string temporaryPath, string finalPath, DateTime lastWriteUtc) =>
+            throw new InvalidOperationException("This fixture expects existing duplicates only.");
+
+        public DurabilityResult EnsureDurable(string filePath)
+        {
+            try
+            {
+                using var exclusive = new FileStream(filePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                if (Interlocked.Increment(ref _attempts) == 1)
+                {
+                    // Hold the first proof open while the other batch worker reaches its candidate read.
+                    Thread.Sleep(TimeSpan.FromSeconds(1));
+                }
+                return new(true);
+            }
+            catch (IOException)
+            {
+                Interlocked.Increment(ref _conflicts);
+                throw;
+            }
+        }
+    }
+
+
+    [TestMethod]
     public async Task DuplicateOnlySecondRun_DoesNotCreateEmptyEventFolder()
     {
         using var env = TestEnvironment.Create();
@@ -543,14 +608,15 @@ public sealed class ImportCoordinatorTests
             return path;
         }
 
-        public ImportCoordinator CreateCoordinator()
+        public ImportCoordinator CreateCoordinator(IFileDurabilityService? durability = null)
         {
             var classifier = new MediaClassifier();
             return new ImportCoordinator(
                 classifier,
                 Tracker,
                 new CameraCardRootResolver(Provider),
-                Provider);
+                Provider,
+                durability);
         }
 
         public void Dispose()
