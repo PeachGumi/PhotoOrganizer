@@ -178,25 +178,61 @@ public sealed class SafeCopyService
             var finalPath = resolution.Path;
             while (true)
             {
-                var finalization = _durability.FinalizeNewFile(transactionTemporaryPath, finalPath, sourceLastWriteUtc);
-                if (finalization.FinalPathCreated)
+                using (await destinationGate.EnterAsync(finalPath, cancellationToken).ConfigureAwait(false))
                 {
-                    // Once the temporary file has become a finalized user-library file,
-                    // cleanup must never delete it even when durability later fails.
-                    temporaryPathForCleanup = null;
-                }
+                    var finalization = _durability.FinalizeNewFile(transactionTemporaryPath, finalPath, sourceLastWriteUtc);
+                    if (finalization.FinalPathCreated)
+                    {
+                        // Once the temporary file has become a finalized user-library file,
+                        // cleanup must never delete it even when durability later fails.
+                        temporaryPathForCleanup = null;
+                    }
 
-                if (finalization.Status == FinalizeFileStatus.Committed)
-                {
-                    break;
-                }
+                    if (finalization.Status == FinalizeFileStatus.Failed)
+                    {
+                        return new CopyResult(
+                            CopyStatus.Failed,
+                            finalization.FinalPathCreated ? finalPath : null,
+                            finalization.Error ?? "Durable destination finalization failed.");
+                    }
 
-                if (finalization.Status == FinalizeFileStatus.Failed)
-                {
-                    return new CopyResult(
-                        CopyStatus.Failed,
-                        finalization.FinalPathCreated ? finalPath : null,
-                        finalization.Error ?? "Durable destination finalization failed.");
+                    if (finalization.Status == FinalizeFileStatus.Committed)
+                    {
+                        if (!PathSafety.TryValidateDirectFilesystemPath(finalPath, out pathError))
+                        {
+                            return new CopyResult(CopyStatus.Failed, finalPath, $"Final copy path became unsafe: {pathError}");
+                        }
+
+                        var finalInfo = new FileInfo(finalPath);
+                        if (finalInfo.Length != sourceSize)
+                        {
+                            return new CopyResult(CopyStatus.Failed, finalPath, "Final copy size verification failed.");
+                        }
+
+                        var finalHash = await Hashing.Sha256Async(finalPath, cancellationToken)
+                            .ConfigureAwait(false);
+
+                        // Re-check after the read as well. A replacement between the first
+                        // path check and hashing must not turn a source alias into a claimed
+                        // independent destination copy.
+                        if (!PathSafety.TryValidateDirectFilesystemPath(finalPath, out pathError))
+                        {
+                            return new CopyResult(CopyStatus.Failed, finalPath, $"Final copy path changed during verification: {pathError}");
+                        }
+
+                        if (!string.Equals(sourceHashDuringCopy, finalHash, StringComparison.Ordinal))
+                        {
+                            return new CopyResult(CopyStatus.Failed, finalPath, "Final copy SHA-256 verification failed.");
+                        }
+
+                        // The hash was just proven by a real post-finalization read. Remembering it
+                        // costs nothing and lets the verification prefilter skip re-reading this
+                        // file over the network. The store only ever rules candidates out, so this
+                        // cannot weaken the reuse decision.
+                        RememberStableHash(finalPath, finalInfo, finalHash);
+
+                        return new CopyResult(CopyStatus.Copied, finalPath);
+                    }
                 }
 
                 resolution = await ResolveDestinationAsync(
@@ -221,41 +257,6 @@ public sealed class SafeCopyService
 
                 finalPath = resolution.Path;
             }
-
-            if (!PathSafety.TryValidateDirectFilesystemPath(finalPath, out pathError))
-            {
-                return new CopyResult(CopyStatus.Failed, finalPath, $"Final copy path became unsafe: {pathError}");
-            }
-
-            var finalInfo = new FileInfo(finalPath);
-            if (finalInfo.Length != sourceSize)
-            {
-                return new CopyResult(CopyStatus.Failed, finalPath, "Final copy size verification failed.");
-            }
-
-            var finalHash = await HashDestinationAsync(finalPath, destinationGate, cancellationToken)
-                .ConfigureAwait(false);
-
-            // Re-check after the read as well. A replacement between the first
-            // path check and hashing must not turn a source alias into a claimed
-            // independent destination copy.
-            if (!PathSafety.TryValidateDirectFilesystemPath(finalPath, out pathError))
-            {
-                return new CopyResult(CopyStatus.Failed, finalPath, $"Final copy path changed during verification: {pathError}");
-            }
-
-            if (!string.Equals(sourceHashDuringCopy, finalHash, StringComparison.Ordinal))
-            {
-                return new CopyResult(CopyStatus.Failed, finalPath, "Final copy SHA-256 verification failed.");
-            }
-
-            // The hash was just proven by a real post-finalization read. Remembering it
-            // costs nothing and lets the verification prefilter skip re-reading this
-            // file over the network. The store only ever rules candidates out, so this
-            // cannot weaken the reuse decision.
-            RememberStableHash(finalPath, finalInfo, finalHash);
-
-            return new CopyResult(CopyStatus.Copied, finalPath);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

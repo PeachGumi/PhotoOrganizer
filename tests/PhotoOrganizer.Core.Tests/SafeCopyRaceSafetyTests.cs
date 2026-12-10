@@ -70,6 +70,73 @@ public sealed class SafeCopyRaceSafetyTests
     }
 
     [TestMethod]
+    public async Task ConcurrentCopyOfNewName_WaitsForPublicationBeforeDuplicateProof()
+    {
+        using var temp = new TempDirectory();
+        using var gate = new DestinationPathGate();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var firstSource = Path.Combine(Directory.CreateDirectory(Path.Combine(temp.Path, "first")).FullName, "photo.jpg");
+        var secondSource = Path.Combine(Directory.CreateDirectory(Path.Combine(temp.Path, "second")).FullName, "photo.jpg");
+        var destination = Directory.CreateDirectory(Path.Combine(temp.Path, "destination")).FullName;
+        var finalPath = Path.Combine(destination, "photo.jpg");
+        const string payload = "synthetic-photo-payload";
+        File.WriteAllText(firstSource, payload);
+        File.WriteAllText(secondSource, payload);
+
+        var durability = new PausedPublicationDurabilityService(gate, timeout.Token);
+        var service = new SafeCopyService(durability);
+        var first = Task.Run(() => service.CopyAsync(firstSource, destination, gate, timeout.Token));
+        Task<CopyResult>? second = null;
+        try
+        {
+            var publicationProtected = await durability.Published.Task.WaitAsync(timeout.Token);
+            second = service.CopyAsync(secondSource, destination, gate, timeout.Token);
+            // On an unprotected build let the contender finish while the publisher is
+            // paused, so the sharing violation does not depend on thread scheduling.
+            if (!publicationProtected)
+            {
+                await second.WaitAsync(timeout.Token);
+            }
+        }
+        finally
+        {
+            durability.FinishPublication.TrySetResult();
+            await Task.WhenAll(first, second ?? first);
+        }
+
+        var firstResult = await first;
+        var secondResult = await second;
+        Assert.AreEqual(CopyStatus.Copied, firstResult.Status, firstResult.Error);
+        Assert.AreEqual(CopyStatus.SkippedDuplicate, secondResult.Status, secondResult.Error);
+        Assert.AreEqual(finalPath, firstResult.DestinationPath);
+        Assert.AreEqual(finalPath, secondResult.DestinationPath);
+        Assert.AreEqual(payload, File.ReadAllText(finalPath));
+        Assert.AreEqual(payload, File.ReadAllText(firstSource));
+        Assert.AreEqual(payload, File.ReadAllText(secondSource));
+        CollectionAssert.AreEqual(new[] { finalPath }, Directory.GetFiles(destination));
+    }
+
+    private sealed class PausedPublicationDurabilityService(DestinationPathGate gate, CancellationToken cancellationToken)
+        : IFileDurabilityService
+    {
+        public TaskCompletionSource<bool> Published { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource FinishPublication { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public FinalizeFileResult FinalizeNewFile(string temporaryPath, string finalPath, DateTime lastWriteUtc)
+        {
+            File.Move(temporaryPath, finalPath, overwrite: false);
+            File.SetLastWriteTimeUtc(finalPath, lastWriteUtc);
+            Published.SetResult(gate.ForPath(finalPath).CurrentCount == 0);
+            FinishPublication.Task.Wait(cancellationToken);
+            return new(FinalizeFileStatus.Committed, true);
+        }
+
+        public DurabilityResult EnsureDurable(string filePath) => FinishPublication.Task.IsCompleted
+            ? new(true)
+            : throw new IOException("Duplicate durability overlapped new-file publication.");
+    }
+
+    [TestMethod]
     public async Task FinalizationFailureBeforeMove_CleansOnlyOwnedPartialAndPreservesSource()
     {
         using var temp = new TempDirectory();
