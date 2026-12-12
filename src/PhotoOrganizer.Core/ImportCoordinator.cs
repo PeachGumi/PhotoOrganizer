@@ -23,6 +23,18 @@ public sealed class ImportCoordinator
         IStorageVolumeProvider volumeProvider,
         IFileDurabilityService? durabilityService = null,
         DestinationHashStore? destinationHashStore = null)
+        : this(classifier, storageSessions, cardRoots, volumeProvider, durabilityService, destinationHashStore, null)
+    {
+    }
+
+    internal ImportCoordinator(
+        MediaClassifier classifier,
+        StorageSessionTracker storageSessions,
+        CameraCardRootResolver cardRoots,
+        IStorageVolumeProvider volumeProvider,
+        IFileDurabilityService? durabilityService,
+        DestinationHashStore? destinationHashStore,
+        IFileHasher? verificationHasher)
     {
         _classifier = classifier;
         _scanner = new MediaScanner(classifier, volumeProvider);
@@ -30,6 +42,7 @@ public sealed class ImportCoordinator
         _verifier = new FormatSafetyVerifier(
             classifier,
             volumeProvider,
+            hasher: verificationHasher,
             durability: durabilityService,
             maxDegreeOfParallelism: MaxConcurrentIoOperations,
             hashStore: destinationHashStore);
@@ -536,8 +549,9 @@ public sealed class ImportCoordinator
                 rescan.Files.Count,
                 "Verifying destination SHA-256 and durable storage commit."));
 
+            var verifiedSourceHashes = new Dictionary<string, string>(PathComparer.Instance);
             var verification = await _verifier
-                .VerifyAsync(rescan.Files, destination, cancellationToken, lookup.FileIndex, copiedDestinationPaths)
+                .VerifyAsync(rescan.Files, destination, cancellationToken, lookup.FileIndex, copiedDestinationPaths, verifiedSourceHashes)
                 .ConfigureAwait(false);
 
             if (!StorageMatches(session, destinationIdentity, destination))
@@ -554,9 +568,8 @@ public sealed class ImportCoordinator
                     verification);
             }
 
-            // Verification can take long enough for another supported file to appear
-            // after the post-copy scan. A final whole-card enumeration closes that
-            // window without repeating the expensive SHA-256/durability pass.
+            // Recheck the whole-card file set after destination verification, then
+            // re-read only the source bytes to catch changes at the same paths.
             var finalRescan = _scanner.Scan(session.CardRoot, cancellationToken);
 
             if (!StorageMatches(session, destinationIdentity, destination))
@@ -591,7 +604,21 @@ public sealed class ImportCoordinator
                 ImportProgressPhase.Verifying,
                 verification.Verified,
                 verification.Total,
-                "Destination copies verified and durably synchronized; camera card may be reused."));
+                "Destination copies verified and durably synchronized; checking final source bytes."));
+
+            var sourceRecheckError = await _verifier
+                .RecheckSourceHashesAsync(finalFiles, verifiedSourceHashes, cancellationToken)
+                .ConfigureAwait(false);
+            if (sourceRecheckError is not null)
+            {
+                errors.Add(sourceRecheckError);
+                return Blocked($"Final source verification failed: {sourceRecheckError} Do not reuse the card.", summary, verification);
+            }
+
+            if (!StorageMatches(session, destinationIdentity, destination))
+            {
+                return Blocked("Source or destination storage changed during the final source byte recheck.", summary, verification);
+            }
 
             if (verification.FullSyncUnsupported)
             {
@@ -600,6 +627,7 @@ public sealed class ImportCoordinator
                     + "デバイスへの書き込み完了保証は保存先ストレージに依存します。");
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             return new ImportRunResult(
                 ImportSafetyStatus.SafeToReuse,
                 $"Verified {verification.Verified} supported file(s) by size and SHA-256 and durably synchronized destination storage. Camera card may be reused.",

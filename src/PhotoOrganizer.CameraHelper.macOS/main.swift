@@ -208,6 +208,9 @@ final class HelperEngine: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDeleg
     // MARK: stdin EOF / 終了処理
 
     func notifyStdinEOF() {
+        guard !exiting else { return }
+        // Completing the active request must not start another one during shutdown.
+        exiting = true
         // 残リクエストを畳んでからセッションを閉じて終了する。
         if let current = active, !current.completed {
             completeActive(code: "badRequest", message: "stdin closed while request in flight")
@@ -222,8 +225,6 @@ final class HelperEngine: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDeleg
     private var exiting = false
 
     private func closeAllSessionsAndExit() {
-        guard !exiting else { return }
-        exiting = true
         var opened = 0
         for state in devices.values where state.sessionOpen {
             state.device.delegate = nil
@@ -342,7 +343,8 @@ final class HelperEngine: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDeleg
 
     // MARK: コマンドディスパッチ
 
-    func handleCommandLine(_ line: String) {
+    func handleCommandLine(_ line: String, startImmediately: Bool = true) {
+        guard !exiting else { return }
         guard let data = line.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data),
               let dict = object as? [String: Any] else {
@@ -364,7 +366,8 @@ final class HelperEngine: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDeleg
 
         switch cmd {
         case "catalog":
-            enqueue(PendingRequest(requestId: requestId, deviceId: deviceId, kind: .catalog))
+            enqueue(PendingRequest(requestId: requestId, deviceId: deviceId, kind: .catalog),
+                    startImmediately: startImmediately)
         case "download":
             guard let itemId = dict["itemId"] as? String, !itemId.isEmpty else {
                 emitError(requestId: requestId, code: "badRequest", message: "missing or invalid itemId")
@@ -380,19 +383,22 @@ final class HelperEngine: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDeleg
                 return
             }
             enqueue(PendingRequest(requestId: requestId, deviceId: deviceId,
-                                   kind: .download(itemId: itemId, directory: directory, fileName: fileName)))
+                                   kind: .download(itemId: itemId, directory: directory, fileName: fileName)),
+                    startImmediately: startImmediately)
         default:
             emitError(requestId: requestId, code: "badRequest", message: "unknown cmd: \(cmd)")
         }
     }
 
-    private func enqueue(_ request: PendingRequest) {
+    private func enqueue(_ request: PendingRequest, startImmediately: Bool) {
         guard devices[request.deviceId] != nil else {
             emitError(requestId: request.requestId, code: "notFound", message: "unknown deviceId: \(request.deviceId)")
             return
         }
         queue.append(request)
-        pumpQueue()
+        if startImmediately {
+            pumpQueue()
+        }
     }
 
     /// 直列実行: active が無ければ次を開始する。
@@ -762,7 +768,7 @@ case "serve":
         for line in drained.lines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if !trimmed.isEmpty {
-                engine.handleCommandLine(trimmed)
+                engine.handleCommandLine(trimmed, startImmediately: !drained.eof)
             }
         }
         if drained.eof {

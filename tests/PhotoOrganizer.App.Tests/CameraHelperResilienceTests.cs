@@ -13,6 +13,11 @@ namespace PhotoOrganizer.App.Tests;
 [DoNotParallelize]
 public sealed class CameraHelperResilienceTests : IDisposable
 {
+    private static readonly TimeSpan RetirementTestBound = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan ShortRetirementTimeout = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan LongRetirementTimeout = TimeSpan.FromMinutes(1);
+    private const string DeviceId = "dev-fake-1";
+
     private readonly string _directory;
     private readonly string _helperPath;
     private readonly bool _supported;
@@ -69,7 +74,9 @@ public sealed class CameraHelperResilienceTests : IDisposable
     private CameraHelperClient CreateTunedClient(
         string behavior,
         TimeSpan? catalogTimeout = null,
-        int maxConsecutiveUnexpectedExits = 3)
+        int maxConsecutiveUnexpectedExits = 3,
+        Action<Process>? killHelperProcess = null,
+        TimeSpan? retirementTimeout = null)
     {
         Environment.SetEnvironmentVariable("FAKE_HELPER_BEHAVIOR", behavior);
         var client = new CameraHelperClient(
@@ -79,7 +86,9 @@ public sealed class CameraHelperResilienceTests : IDisposable
             maximumRestartDelay: TimeSpan.FromMilliseconds(200),
             stabilityWindow: TimeSpan.FromSeconds(30),
             maxConsecutiveUnexpectedExits: maxConsecutiveUnexpectedExits,
-            catalogResponseTimeout: catalogTimeout ?? TimeSpan.FromMilliseconds(1500));
+            catalogResponseTimeout: catalogTimeout ?? TimeSpan.FromMilliseconds(1500),
+            killHelperProcess: killHelperProcess,
+            retirementTimeout: retirementTimeout);
         _clients.Add(client);
         return client;
     }
@@ -266,6 +275,157 @@ public sealed class CameraHelperResilienceTests : IDisposable
         }
     }
 
+    [TestMethod]
+    public async Task FailedKill_FaultsRecoveryWithoutReadmittingToOldHelper()
+    {
+        if (SkipIfUnsupported()) return;
+        var killStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseKill = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var client = CreateTunedClient("retirement", killHelperProcess: _ =>
+        {
+            killStarted.SetResult();
+            releaseKill.Task.WaitAsync(RetirementTestBound).GetAwaiter().GetResult();
+            throw new IOException("Injected kill failure.");
+        }, retirementTimeout: LongRetirementTimeout);
+        using var cancellation = new CancellationTokenSource();
+        var (original, peer) = StartRetirementRequests(client, cancellation.Token);
+        try
+        {
+            cancellation.Cancel();
+            await killStarted.Task.WaitAsync(RetirementTestBound);
+            var waiting = RequestDownload(client);
+            Assert.IsFalse(waiting.IsCompleted);
+            releaseKill.SetResult();
+
+            await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => original.WaitAsync(RetirementTestBound));
+            var failure = await ExpectRecoveryFailure(waiting);
+            Assert.AreEqual("Injected kill failure.", failure.InnerException?.Message);
+            await ExpectRecoveryFailure(peer);
+            await ExpectRecoveryFailure(RequestDownload(client));
+            AssertFirstHelperOnly();
+        }
+        finally
+        {
+            releaseKill.TrySetResult();
+        }
+    }
+
+    [TestMethod]
+    public async Task MissingExitNotification_FaultsRecoveryAtDeadline()
+    {
+        if (SkipIfUnsupported()) return;
+        using var client = CreateTunedClient("retirement", killHelperProcess: _ => { },
+            retirementTimeout: ShortRetirementTimeout);
+        using var cancellation = new CancellationTokenSource();
+        var (original, peer) = StartRetirementRequests(client, cancellation.Token);
+
+        cancellation.Cancel();
+        var waiting = RequestDownload(client);
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => original.WaitAsync(RetirementTestBound));
+        await ExpectRecoveryFailure(waiting);
+        await ExpectRecoveryFailure(peer);
+        await ExpectRecoveryFailure(RequestDownload(client));
+        AssertFirstHelperOnly();
+
+        await Task.Run(client.Dispose).WaitAsync(RetirementTestBound);
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => RequestDownload(client).WaitAsync(RetirementTestBound));
+        AssertFirstHelperOnly();
+    }
+
+    [TestMethod]
+    public async Task LateOldHelperExit_UsesNormalRestartAfterRecoveryTimeout()
+    {
+        if (SkipIfUnsupported()) return;
+        var killTarget = new TaskCompletionSource<Process>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var client = CreateTunedClient("retirement", catalogTimeout: TimeSpan.FromSeconds(2),
+            killHelperProcess: process => killTarget.SetResult(process), retirementTimeout: ShortRetirementTimeout);
+        var original = client.GetCatalogAsync(DeviceId, CancellationToken.None);
+        var retiring = await killTarget.Task.WaitAsync(RetirementTestBound);
+        var responseTimeout = await Assert.ThrowsExactlyAsync<IOException>(() => original.WaitAsync(RetirementTestBound));
+        var recoveryTimeout = await ExpectRecoveryFailure(RequestDownload(client));
+        Assert.AreNotEqual(responseTimeout.Message, recoveryTimeout.Message);
+        Assert.IsFalse(retiring.HasExited);
+        CollectionAssert.AreEqual(new[] { "1" }, File.ReadAllLines(LaunchMarker));
+        CollectionAssert.AreEqual(new[] { "1:1" }, File.ReadAllLines(WriteMarker));
+
+        retiring.Kill();
+        await AssertReplacementAnswers(client, "1:1", "2:3");
+    }
+
+    [TestMethod]
+    public async Task ExitBeforeRetirementDeadline_AdmitsWaitingRequestToReplacement()
+    {
+        if (SkipIfUnsupported()) return;
+        var killTarget = new TaskCompletionSource<Process>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var client = CreateTunedClient("retirement", killHelperProcess: process => killTarget.SetResult(process),
+            retirementTimeout: LongRetirementTimeout);
+        using var cancellation = new CancellationTokenSource();
+        var (original, peer) = StartRetirementRequests(client, cancellation.Token);
+        cancellation.Cancel();
+        var retiring = await killTarget.Task.WaitAsync(RetirementTestBound);
+        var waiting = RequestDownload(client);
+        Assert.IsFalse(waiting.IsCompleted);
+        AssertFirstHelperOnly();
+
+        retiring.Kill();
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => original.WaitAsync(RetirementTestBound));
+        await ExpectRecoveryFailure(peer);
+        Assert.AreEqual(3L, (await waiting.WaitAsync(RetirementTestBound)).Size);
+        await AssertReplacementAnswers(client, "1:1", "1:2", "2:3", "2:4");
+    }
+
+    [TestMethod]
+    public async Task DisposeBeforeRetirementDeadline_ReleasesPendingAndWaitingRequests()
+    {
+        if (SkipIfUnsupported()) return;
+        using var client = CreateTunedClient("retirement", killHelperProcess: _ => { },
+            retirementTimeout: LongRetirementTimeout);
+        using var cancellation = new CancellationTokenSource();
+        var (original, peer) = StartRetirementRequests(client, cancellation.Token);
+        cancellation.Cancel();
+        var waiting = RequestDownload(client);
+        Assert.IsFalse(waiting.IsCompleted);
+
+        await Task.Run(client.Dispose).WaitAsync(RetirementTestBound);
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => original.WaitAsync(RetirementTestBound));
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => peer.WaitAsync(RetirementTestBound));
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => waiting.WaitAsync(RetirementTestBound));
+        AssertFirstHelperOnly();
+    }
+
+    private string LaunchMarker => Path.Combine(_directory, "retirement-launches");
+    private string WriteMarker => Path.Combine(_directory, "retirement-writes");
+
+    private (Task Original, Task Peer) StartRetirementRequests(CameraHelperClient client, CancellationToken token)
+    {
+        var original = RequestDownload(client, token);
+        var peer = RequestDownload(client);
+        Assert.IsTrue(WaitFor(() => File.Exists(WriteMarker) && File.ReadAllLines(WriteMarker).Contains("1:2")),
+            "Both requests must reach the first helper before retirement.");
+        return (original, peer);
+    }
+
+    private Task<CameraDownloadResult> RequestDownload(CameraHelperClient client, CancellationToken token = default) =>
+        client.DownloadAsync(DeviceId, "item-1", _directory, "fake.jpg", token);
+
+    private static Task<IOException> ExpectRecoveryFailure(Task request) =>
+        Assert.ThrowsExactlyAsync<IOException>(() => request.WaitAsync(RetirementTestBound));
+
+    private void AssertFirstHelperOnly()
+    {
+        CollectionAssert.AreEqual(new[] { "1" }, File.ReadAllLines(LaunchMarker));
+        CollectionAssert.AreEqual(new[] { "1:1", "1:2" }, File.ReadAllLines(WriteMarker));
+    }
+
+    private async Task AssertReplacementAnswers(CameraHelperClient client, params string[] expectedWrites)
+    {
+        Assert.IsTrue(WaitFor(() => File.ReadAllLines(LaunchMarker).Contains("2")), "Replacement did not launch.");
+        var catalog = await client.GetCatalogAsync(DeviceId, CancellationToken.None).WaitAsync(RetirementTestBound);
+        Assert.AreEqual(1, catalog.Count);
+        CollectionAssert.AreEqual(new[] { "1", "2" }, File.ReadAllLines(LaunchMarker));
+        CollectionAssert.AreEqual(expectedWrites, File.ReadAllLines(WriteMarker));
+    }
+
     private const string FakeHelperScript = @"#!/usr/bin/env python3
 """"""Fake photoorganizer-camera-helper for abnormal-path tests.
 Environment knobs:
@@ -292,6 +452,15 @@ def emit(obj):
 
 
 def main():
+    launch = None
+    if BEHAVIOR == ""retirement"":
+        folder = os.path.dirname(__file__)
+        launches = os.path.join(folder, ""retirement-launches"")
+        writes = os.path.join(folder, ""retirement-writes"")
+        launch = 2 if os.path.exists(launches) else 1
+        with open(launches, ""a"") as handle:
+            handle.write(f""{launch}\n"")
+
     emit({""type"": ""ready"", ""version"": ""1""})
 
     if BEHAVIOR == ""crash-loop"":
@@ -339,6 +508,11 @@ def main():
         except json.JSONDecodeError:
             continue
         rid = cmd.get(""requestId"")
+        if launch is not None:
+            with open(writes, ""a"") as handle:
+                handle.write(f""{launch}:{rid}\n"")
+            if launch == 1:
+                continue  # Keep draining stdin so any forbidden admission leaves a marker.
         if cmd.get(""cmd"") == ""catalog"":
             if BEHAVIOR == ""hang-on-catalog"":
                 # Never answer: simulates a helper stuck inside ImageCaptureCore.

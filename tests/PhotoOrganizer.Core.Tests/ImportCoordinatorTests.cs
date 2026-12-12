@@ -404,6 +404,116 @@ public sealed class ImportCoordinatorTests
     }
 
     [TestMethod]
+    public async Task CancellationInFinalProgressCallback_BlocksReuse()
+    {
+        using var env = TestEnvironment.Create();
+        env.AddCameraFile("DCIM/photo.jpg", "AAAA", new DateTime(2026, 9, 11));
+        var coordinator = env.CreateCoordinator();
+        using var cancellation = new CancellationTokenSource();
+        var result = await coordinator.ImportAsync(
+            coordinator.ScanCard(env.CardRoot).Session!, env.DestinationRoot, "Event",
+            AtFinalVerification(cancellation.Cancel), cancellation.Token);
+
+        Assert.IsTrue(cancellation.IsCancellationRequested);
+        Assert.AreEqual(ImportSafetyStatus.Blocked, result.Status);
+        Assert.IsFalse(result.IsSafeToReuse);
+        StringAssert.Contains(result.Message, "cancelled");
+        Assert.AreEqual(1, result.Summary.Copied);
+        Assert.AreEqual("AAAA", File.ReadAllText(Path.Combine(result.Summary.BasePath, "JPG", "photo.jpg")));
+    }
+
+    [TestMethod]
+    public async Task SameLengthSourceEditAfterVerification_BlocksReuse()
+    {
+        using var env = TestEnvironment.Create();
+        var source = env.AddCameraFile("DCIM/photo.jpg", "AAAA", new DateTime(2026, 9, 11));
+        var mtime = File.GetLastWriteTimeUtc(source);
+        var coordinator = env.CreateCoordinator();
+        var progress = AtFinalVerification(() =>
+        {
+            File.WriteAllText(source, "BBBB");
+            File.SetLastWriteTimeUtc(source, mtime);
+        });
+
+        var result = await coordinator.ImportAsync(
+            coordinator.ScanCard(env.CardRoot).Session!, env.DestinationRoot, "Event", progress);
+
+        Assert.AreEqual(ImportSafetyStatus.Blocked, result.Status);
+        Assert.IsFalse(result.IsSafeToReuse);
+        StringAssert.Contains(result.Message, "source bytes changed");
+        Assert.AreEqual("BBBB", File.ReadAllText(source));
+        Assert.AreEqual(mtime, File.GetLastWriteTimeUtc(source));
+        Assert.AreEqual("AAAA", File.ReadAllText(Path.Combine(result.Summary.BasePath, "JPG", "photo.jpg")));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task UnchangedSourceAtFinalRecheck_StillApproves(bool duplicatesOnly)
+    {
+        using var env = TestEnvironment.Create();
+        var source = env.AddCameraFile("DCIM/photo.jpg", "AAAA", new DateTime(2026, 9, 11));
+        if (duplicatesOnly)
+        {
+            File.WriteAllText(Path.Combine(env.DestinationRoot, "archive.jpg"), "AAAA");
+        }
+
+        var coordinator = env.CreateCoordinator();
+        var result = await coordinator.ImportAsync(
+            coordinator.ScanCard(env.CardRoot).Session!, env.DestinationRoot, "Event");
+
+        Assert.AreEqual(ImportSafetyStatus.SafeToReuse, result.Status, result.Message);
+        Assert.AreEqual(duplicatesOnly ? 0 : 1, result.Summary.Copied);
+        Assert.AreEqual(duplicatesOnly ? 1 : 0, result.Summary.SkippedAlreadyBackedUp);
+        Assert.AreEqual(duplicatesOnly ? null : "2026-09-11", result.EventDateKey);
+        Assert.AreEqual("AAAA", File.ReadAllText(source));
+    }
+
+    [TestMethod]
+    public async Task CancellationDuringFinalSourceRecheck_BlocksReuse()
+    {
+        using var env = TestEnvironment.Create();
+        var source = env.AddCameraFile("DCIM/photo.jpg", "AAAA", new DateTime(2026, 9, 11));
+        using var cancellation = new CancellationTokenSource();
+        var hasher = new CancelAfterFinalHash(source, cancellation);
+        var coordinator = env.CreateCoordinator(verificationHasher: hasher);
+        var result = await coordinator.ImportAsync(
+            coordinator.ScanCard(env.CardRoot).Session!, env.DestinationRoot, "Event",
+            AtFinalVerification(() => hasher.Armed = true), cancellation.Token);
+
+        Assert.IsTrue(cancellation.IsCancellationRequested, "The final source hash must have run.");
+        Assert.AreEqual(ImportSafetyStatus.Blocked, result.Status);
+        Assert.IsFalse(result.IsSafeToReuse);
+        StringAssert.Contains(result.Message, "cancelled");
+        Assert.AreEqual("AAAA", File.ReadAllText(Path.Combine(result.Summary.BasePath, "JPG", "photo.jpg")));
+    }
+
+    private sealed class CancelAfterFinalHash(string source, CancellationTokenSource cancellation) : IFileHasher
+    {
+        private readonly Sha256FileHasher _inner = new();
+        public bool Armed { get; set; }
+
+        public async Task<string> Sha256Async(string path, CancellationToken cancellationToken = default)
+        {
+            var hash = await _inner.Sha256Async(path, cancellationToken);
+            if (Armed && PathComparer.Instance.Equals(path, Path.GetFullPath(source)))
+            {
+                // A read may complete successfully just as cancellation is requested.
+                cancellation.Cancel();
+            }
+            return hash;
+        }
+    }
+
+    private static IProgress<ImportProgress> AtFinalVerification(Action callback) => new InlineProgress(update =>
+    {
+        if (update.Phase == ImportProgressPhase.Verifying && update.Total > 0 && update.Current == update.Total)
+        {
+            callback();
+        }
+    });
+
+    [TestMethod]
     public async Task SessionContainingFileOutsideCard_IsRejectedBeforeCopy()
     {
         using var env = TestEnvironment.Create();
@@ -608,7 +718,9 @@ public sealed class ImportCoordinatorTests
             return path;
         }
 
-        public ImportCoordinator CreateCoordinator(IFileDurabilityService? durability = null)
+        public ImportCoordinator CreateCoordinator(
+            IFileDurabilityService? durability = null,
+            IFileHasher? verificationHasher = null)
         {
             var classifier = new MediaClassifier();
             return new ImportCoordinator(
@@ -616,7 +728,9 @@ public sealed class ImportCoordinatorTests
                 Tracker,
                 new CameraCardRootResolver(Provider),
                 Provider,
-                durability);
+                durability,
+                destinationHashStore: null,
+                verificationHasher: verificationHasher);
         }
 
         public void Dispose()

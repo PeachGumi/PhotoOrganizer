@@ -70,7 +70,8 @@ public sealed class FormatSafetyVerifier
         string destinationRoot,
         CancellationToken cancellationToken,
         DestinationFileIndex? existingIndex,
-        IReadOnlyCollection<string>? additionalDestinationPaths)
+        IReadOnlyCollection<string>? additionalDestinationPaths,
+        Dictionary<string, string>? verifiedSourceHashes = null)
     {
         try
         {
@@ -79,7 +80,8 @@ public sealed class FormatSafetyVerifier
                     destinationRoot,
                     cancellationToken,
                     existingIndex,
-                    additionalDestinationPaths)
+                    additionalDestinationPaths,
+                    verifiedSourceHashes)
                 .ConfigureAwait(false);
         }
         finally
@@ -93,7 +95,8 @@ public sealed class FormatSafetyVerifier
         string destinationRoot,
         CancellationToken cancellationToken,
         DestinationFileIndex? existingIndex,
-        IReadOnlyCollection<string>? additionalDestinationPaths)
+        IReadOnlyCollection<string>? additionalDestinationPaths,
+        Dictionary<string, string>? verifiedSourceHashes = null)
     {
         var supported = sourceFiles
             .Where(_classifier.IsSupported)
@@ -198,6 +201,10 @@ public sealed class FormatSafetyVerifier
             {
                 verified++;
                 fullSyncUnsupported |= result.FlushOnly;
+                if (verifiedSourceHashes is not null && result.SourceHash is not null)
+                {
+                    verifiedSourceHashes[supported[sourceIndex]] = result.SourceHash;
+                }
             }
             else
             {
@@ -208,6 +215,43 @@ public sealed class FormatSafetyVerifier
         }
 
         return new FormatVerificationResult(supported.Length, verified, unverified, errors, fullSyncUnsupported);
+    }
+
+    // Paths come from the normalized final scan. This samples each source again;
+    // it is not an atomic snapshot and never touches the destination library.
+    internal async Task<string?> RecheckSourceHashesAsync(
+        IEnumerable<string> sourceFiles,
+        IReadOnlyDictionary<string, string> verifiedSourceHashes,
+        CancellationToken cancellationToken)
+    {
+        foreach (var source in sourceFiles)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!verifiedSourceHashes.TryGetValue(source, out var expectedHash))
+            {
+                return $"{source}: no verified source hash exists.";
+            }
+
+            if (!PathSafety.TryValidateDirectFilesystemPath(source, out var pathError))
+            {
+                return $"{source}: source path is not direct: {pathError}";
+            }
+
+            try
+            {
+                var currentHash = await _hasher.Sha256Async(source, cancellationToken).ConfigureAwait(false);
+                if (!string.Equals(expectedHash, currentHash, StringComparison.Ordinal))
+                {
+                    return $"{source}: source bytes changed after durable verification.";
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                return $"{source}: could not re-read source bytes: {ex.Message}";
+            }
+        }
+
+        return null;
     }
 
     private async Task<SourceVerificationResult> VerifySourceAsync(
@@ -248,9 +292,6 @@ public sealed class FormatSafetyVerifier
             var sourceHash = await _hasher
                 .Sha256Async(source, cancellationToken)
                 .ConfigureAwait(false);
-            var matched = false;
-            var flushOnly = false;
-
             foreach (var candidate in candidates)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -345,9 +386,8 @@ public sealed class FormatSafetyVerifier
                         continue;
                     }
 
-                    flushOnly = durability.Level == DurabilityLevel.FlushOnly;
-                    matched = true;
-                    break;
+                    return new SourceVerificationResult(
+                        true, errors, durability.Level == DurabilityLevel.FlushOnly, freshSourceHash);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -355,7 +395,7 @@ public sealed class FormatSafetyVerifier
                 }
             }
 
-            return new SourceVerificationResult(matched, errors, flushOnly);
+            return new SourceVerificationResult(false, errors);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -440,5 +480,6 @@ public sealed class FormatSafetyVerifier
         return merged;
     }
 
-    private sealed record SourceVerificationResult(bool Matched, IReadOnlyList<string> Errors, bool FlushOnly = false);
+    private sealed record SourceVerificationResult(
+        bool Matched, IReadOnlyList<string> Errors, bool FlushOnly = false, string? SourceHash = null);
 }
